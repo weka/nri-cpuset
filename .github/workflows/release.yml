@@ -16,6 +16,14 @@ name: release
 on:
   push:
     branches: [main]
+  # Manual recovery/republish: publish an EXISTING tag (e.g. when a release
+  # run tagged but failed before publishing). Skips the tagging step.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish (e.g. v1.3.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -48,24 +56,50 @@ jobs:
       - name: Test
         run: task test
 
+      # Fail BEFORE tagging: the tag action below creates and pushes the tag
+      # immediately, so a credentials failure after it strands a tag with no
+      # artifacts (re-runs then find no new commits and skip).
+      - name: Check quay credentials
+        run: |
+          if [ -z "${{ secrets.QUAY_USERNAME }}" ] || [ -z "${{ secrets.QUAY_PASSWORD }}" ]; then
+            echo "::error::QUAY_USERNAME / QUAY_PASSWORD are empty. They must be repository-level Actions SECRETS (Settings -> Secrets and variables -> Actions -> Secrets tab), with exactly these names. Variables or environment-scoped secrets are not visible to this workflow."
+            exit 1
+          fi
+
       - name: Compute next semver from Conventional Commits
         id: semver
+        if: github.event_name == 'push'
         uses: mathieudutour/github-tag-action@v6.2
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           default_bump: false # no feat/fix/breaking since last tag -> no release
           tag_prefix: v
 
+      # One release tag for the rest of the workflow: the freshly computed one
+      # on push, or the operator-supplied existing tag on manual dispatch.
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1 || { echo "::error::tag ${TAG} does not exist"; exit 1; }
+            # Build exactly what the tag points at, not the current HEAD
+            git checkout "refs/tags/${TAG}"
+          else
+            TAG="${{ steps.tag.outputs.release_tag }}"
+          fi
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
       - name: No release needed
-        if: steps.semver.outputs.new_tag == ''
+        if: steps.tag.outputs.release_tag == ''
         run: echo "No feat/fix/BREAKING commits since ${{ steps.semver.outputs.previous_tag }} — skipping release."
 
       - name: Log in to quay.io
-        if: steps.semver.outputs.new_tag != ''
+        if: steps.tag.outputs.release_tag != ''
         run: echo "${{ secrets.QUAY_PASSWORD }}" | docker login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
 
       - name: Install Dagger CLI
-        if: steps.semver.outputs.new_tag != ''
+        if: steps.tag.outputs.release_tag != ''
         run: |
           cd /usr/local
           # Must match dagger.json's engineVersion.
@@ -73,12 +107,12 @@ jobs:
           dagger version
 
       - name: Build release binaries
-        if: steps.semver.outputs.new_tag != ''
+        if: steps.tag.outputs.release_tag != ''
         # For the direct host installation path (deploy-plugin.sh /
         # /opt/nri/plugins): linux amd64 + arm64.
         run: |
           set -euo pipefail
-          VERSION="${{ steps.semver.outputs.new_tag }}"
+          VERSION="${{ steps.tag.outputs.release_tag }}"
           mkdir -p dist
           for target in linux/amd64 linux/arm64; do
             export GOOS="${target%/*}" GOARCH="${target#*/}"
@@ -88,7 +122,7 @@ jobs:
           ls -lh dist/
 
       - name: Publish image + chart under semver (dagger push-helm)
-        if: steps.semver.outputs.new_tag != ''
+        if: steps.tag.outputs.release_tag != ''
         env:
           QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
           QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
@@ -97,13 +131,13 @@ jobs:
             --source=. \
             --helm-username=env://QUAY_USERNAME \
             --helm-password=env://QUAY_PASSWORD \
-            --version "${{ steps.semver.outputs.new_tag }}"
+            --version "${{ steps.tag.outputs.release_tag }}"
 
       - name: Create GitHub Release
-        if: steps.semver.outputs.new_tag != ''
+        if: steps.tag.outputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.semver.outputs.new_tag }}
+          tag_name: ${{ steps.tag.outputs.release_tag }}
           generate_release_notes: true
           files: dist/weka-cpuset_*
           body: |
@@ -115,12 +149,12 @@ jobs:
 
             ```
             helm upgrade --install weka-nri-cpuset oci://quay.io/weka.io/helm/weka-nri-cpuset \
-              --version ${{ steps.semver.outputs.new_tag }} \
+              --version ${{ steps.tag.outputs.release_tag }} \
               --namespace kube-system
             ```
 
             ```
-            docker pull quay.io/weka.io/weka-nri-cpuset:${{ steps.semver.outputs.new_tag }}
+            docker pull quay.io/weka.io/weka-nri-cpuset:${{ steps.tag.outputs.release_tag }}
             ```
 
             ### Direct host installation
@@ -130,7 +164,7 @@ jobs:
             which guarantees pinning from the first container after node boot:
 
             ```
-            curl -fsSL https://github.com/${{ github.repository }}/releases/download/${{ steps.semver.outputs.new_tag }}/weka-cpuset_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
+            curl -fsSL https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.release_tag }}/weka-cpuset_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
               -o /opt/nri/plugins/99-weka-cpuset && chmod +x /opt/nri/plugins/99-weka-cpuset
             ```
 
