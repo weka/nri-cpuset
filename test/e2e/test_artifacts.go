@@ -203,7 +203,10 @@ func (ta *TestArtifacts) collectStuckPodsAndDumps(failureDir string) {
 				continue
 			}
 			report.WriteString(fmt.Sprintf("### Node %s (plugin pod %s)\n\n", pod.Spec.NodeName, pod.Name))
-			if err := execInPluginPod(pod.Name, []string{"kill", "-QUIT", "1"}); err != nil {
+			// The plugin runs with hostPID, so PID 1 is the HOST's init (on
+			// k3s that is the k3s process itself!) — target the plugin
+			// process by name, never PID 1.
+			if err := execInPluginPod(pod.Name, []string{"sh", "-c", "kill -QUIT $(pgrep -o weka-cpuset)"}); err != nil {
 				report.WriteString(fmt.Sprintf("Failed to send SIGQUIT: %v\n\n", err))
 				continue
 			}

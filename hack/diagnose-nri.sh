@@ -103,7 +103,9 @@ if [[ "$DO_DUMP" == "true" ]]; then
             grep -qx "$node" "$OUT_DIR/stuck-nodes.txt" 2>/dev/null || continue
         fi
         echo "Dumping goroutines on $node (pod $pod)..."
-        kubectl exec -n kube-system "$pod" -- kill -QUIT 1 || true
+        # hostPID: PID 1 here is the HOST's init (on k3s: the k3s process
+        # itself) — always target the plugin process by name, never PID 1
+        kubectl exec -n kube-system "$pod" -- sh -c 'kill -QUIT $(pgrep -o weka-cpuset)' || true
         sleep 3
         kubectl logs -n kube-system "$pod" --previous --tail=4000 > "$OUT_DIR/goroutine-dump-$node.txt" 2>&1 \
             || kubectl logs -n kube-system "$pod" --tail=4000 > "$OUT_DIR/goroutine-dump-$node.txt" 2>&1 || true
