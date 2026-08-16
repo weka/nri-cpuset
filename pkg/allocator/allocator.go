@@ -7,6 +7,7 @@ import (
 	"github.com/containerd/nri/pkg/api"
 	containerutil "github.com/weka/nri-cpuset/pkg/container"
 	"github.com/weka/nri-cpuset/pkg/numa"
+	"github.com/weka/nri-cpuset/pkg/wlog"
 )
 
 const (
@@ -72,12 +73,12 @@ func (a *CPUAllocator) AllocateExclusiveCPUsWithSiblings(count int, reserved []i
 	}
 
 	// ENHANCED DEBUG LOG FOR CPU ALLOCATION
-	fmt.Printf("DEBUG: AllocateExclusiveCPUs need=%d, reserved=%v (%d CPUs), available=%v (%d CPUs), online=%v (%d CPUs)\n",
+	wlog.Debugf("AllocateExclusiveCPUs need=%d, reserved=%v (%d CPUs), available=%v (%d CPUs), online=%v (%d CPUs)",
 		count, reserved, len(reserved), available, len(available), a.onlineCPUs, len(a.onlineCPUs))
 
 	if len(available) < count {
 		// ENHANCED ERROR WITH DEBUG INFO
-		fmt.Printf("ERROR: CPU allocation failed - need %d CPUs, have %d available. Reserved CPUs: %v. Online CPUs: %v\n",
+		wlog.Errorf("CPU allocation failed - need %d CPUs, have %d available. Reserved CPUs: %v. Online CPUs: %v",
 			count, len(available), reserved, a.onlineCPUs)
 		return nil, fmt.Errorf("insufficient free CPUs: need %d, have %d (reserved: %v)", count, len(available), reserved)
 	}
@@ -96,7 +97,7 @@ func (a *CPUAllocator) AllocateExclusiveCPUsWithSiblings(count int, reserved []i
 // allocateWithSiblingPreference implements the improved sibling allocation strategy
 func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int, reservedSet map[int]struct{}) []int {
 	htEnabled := a.numa.IsHyperthreadingEnabled()
-	fmt.Printf("DEBUG: allocateWithSiblingPreference count=%d, hyperthreading=%t\n", count, htEnabled)
+	wlog.Debugf("allocateWithSiblingPreference count=%d, hyperthreading=%t", count, htEnabled)
 
 	if !htEnabled {
 		// No hyperthreading, avoid CPU 0 if possible and return first available CPUs
@@ -104,7 +105,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 	}
 
 	coreGroups := a.numa.GetPhysicalCoreGroups()
-	fmt.Printf("DEBUG: Found %d core groups: %v\n", len(coreGroups), coreGroups)
+	wlog.Debugf("Found %d core groups: %v", len(coreGroups), coreGroups)
 	var allocated []int
 	remaining := count
 
@@ -205,7 +206,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 
 	// Phase 3: Allocate remaining CPUs with intelligent partial core strategy
 	if remaining > 0 {
-		fmt.Printf("DEBUG: Phase 3 - allocating %d remaining CPUs\n", remaining)
+		wlog.Debugf("Phase 3 - allocating %d remaining CPUs", remaining)
 
 		// Strategy for remaining CPUs (typically 1 CPU for odd requests):
 		// 1. First: Use partial cores (where sibling is already reserved)
@@ -239,7 +240,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 
 			// Perfect case: partial core (1 reserved, 1 available)
 			if availableInGroup == 1 && reservedInGroup == 1 {
-				fmt.Printf("DEBUG: Using partial core %d (group %d) - CPU %d available, sibling reserved\n",
+				wlog.Debugf("Using partial core %d (group %d) - CPU %d available, sibling reserved",
 					groupIdx, groupIdx, availableCPU)
 				allocated = append(allocated, availableCPU)
 				delete(availableSet, availableCPU)
@@ -249,7 +250,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 
 		// Step 2: If no partial cores, break up a new core (prefer core 0↔32)
 		if remainingAllocated < remaining {
-			fmt.Printf("DEBUG: No partial cores available, breaking up a new core\n")
+			wlog.Debugf("No partial cores available, breaking up a new core")
 
 			// Find the best core to break up - prefer core 0↔32, then others
 			bestCoreToBreak := -1
@@ -300,7 +301,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 
 			// Allocate from the chosen core to break up
 			if bestCoreToBreak >= 0 && remainingAllocated < remaining {
-				fmt.Printf("DEBUG: Breaking up core %d, using CPU %d (leaves sibling for future reuse)\n",
+				wlog.Debugf("Breaking up core %d, using CPU %d (leaves sibling for future reuse)",
 					bestCoreToBreak, bestCPU)
 				allocated = append(allocated, bestCPU)
 				delete(availableSet, bestCPU)
@@ -310,7 +311,7 @@ func (a *CPUAllocator) allocateWithSiblingPreference(available []int, count int,
 
 		// Step 3: Last resort - simple allocation with CPU 0 avoidance
 		if remainingAllocated < remaining {
-			fmt.Printf("DEBUG: Last resort allocation for remaining %d CPUs\n", remaining-remainingAllocated)
+			wlog.Debugf("Last resort allocation for remaining %d CPUs", remaining-remainingAllocated)
 
 			var remainingCPUs []int
 			for cpu := range availableSet {
@@ -598,7 +599,7 @@ func (a *CPUAllocator) HandleAnnotatedContainerWithIntegerConflictCheck(pod *api
 		memNodes = []int{singleNode}
 	}
 
-	fmt.Printf("DEBUG: HandleAnnotatedContainerWithIntegerConflictCheck returning CPUs: %v for annotation: %s\n", cpus, cpuList)
+	wlog.Debugf("HandleAnnotatedContainerWithIntegerConflictCheck returning CPUs: %v for annotation: %s", cpus, cpuList)
 	return &AllocationResult{
 		CPUs:     cpus,
 		MemNodes: memNodes,

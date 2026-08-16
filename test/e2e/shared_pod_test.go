@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -238,10 +239,11 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 				"Persistent shared pod should continue to have CPU assignment after pool update")
 		})
 
-		It("should reject shared pods when shared pool is empty", func() {
-			By("Creating annotated pods to consume all CPUs")
-			// Annotate every CPU the node actually has so the shared pool is
-			// genuinely empty regardless of node size
+		It("should reject reservations that would empty the shared pool", func() {
+			By("Attempting to annotate every CPU the node has")
+			// The shared-pool floor (--min-shared-cpus, default 1) must reject
+			// a reservation that would leave shared and system workloads with
+			// no CPUs, instead of letting the pool silently empty
 			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
 			Expect(err).ToNot(HaveOccurred())
 			nodeCapacity := node.Status.Capacity.Cpu().Value()
@@ -249,30 +251,30 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 				"weka.io/cores-ids": fmt.Sprintf("0-%d", nodeCapacity-1),
 			}, nil)
 
-			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
+			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 
-			By("Attempting to create a shared pod")
-			sharedPod := createTestPod("should-fail-shared", nil, nil)
-			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, sharedPod, metav1.CreateOptions{})
-			Expect(err).ToNot(HaveOccurred())
-
-			By("Verifying shared pod fails due to empty pool")
+			By("Verifying the all-CPU reservation is rejected at container creation")
 			Eventually(func() bool {
-				updatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, sharedPod.Name, metav1.GetOptions{})
+				updatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, createdAnnotated.Name, metav1.GetOptions{})
 				if err != nil {
 					return false
 				}
-
 				for _, containerStatus := range updatedPod.Status.ContainerStatuses {
-					if containerStatus.State.Waiting != nil {
+					if containerStatus.State.Waiting != nil &&
+						strings.Contains(containerStatus.State.Waiting.Message, "shared pool") {
 						return true
 					}
 				}
-
-				return updatedPod.Status.Phase == corev1.PodFailed
+				return false
 			}, timeout, interval).Should(BeTrue(),
-				"Shared pod should fail when shared pool is empty")
+				"Annotated pod reserving every CPU must be rejected by the shared-pool floor")
+
+			By("Verifying shared pods still run normally")
+			sharedPod := createTestPod("still-works-shared", nil, nil)
+			createdShared, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, sharedPod, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			waitForPodRunning(createdShared.Name)
 		})
 	})
 })

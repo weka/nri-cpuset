@@ -30,7 +30,8 @@ spec:
         imagePullPolicy: IfNotPresent
         args:
         - "--socket=/var/run/nri/nri.sock"
-        - "--log-level=info"
+        # debug for the dev/test manifest; the helm chart (production) defaults to info
+        - "--log-level=debug"
         securityContext:
           privileged: true
         env:

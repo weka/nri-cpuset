@@ -44,6 +44,10 @@ spec:
             - "--socket={{ .Values.hostPaths.nriSocket }}/nri.sock"
             - "--log-level={{ .Values.logLevel }}"
             - "--plugin-index={{ .Values.pluginIndex }}"
+            - "--min-shared-cpus={{ .Values.minSharedCPUs }}"
+            {{- if .Values.strictAnnotatedResources }}
+            - "--strict-annotated-resources"
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:

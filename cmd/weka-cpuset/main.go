@@ -6,8 +6,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"sort"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +18,7 @@ import (
 	containerPkg "github.com/weka/nri-cpuset/pkg/container"
 	"github.com/weka/nri-cpuset/pkg/numa"
 	"github.com/weka/nri-cpuset/pkg/state"
+	"github.com/weka/nri-cpuset/pkg/wlog"
 )
 
 const (
@@ -38,6 +37,7 @@ const (
 // Mode is now a string, so no conversion needed
 
 type plugin struct {
+	stubMu    sync.Mutex // guards stub across reconnect swaps
 	stub      stub.Stub
 	mask      stub.EventMask
 	state     *state.Manager
@@ -48,11 +48,6 @@ type plugin struct {
 	updateQueue  chan updateRequest
 	updateCtx    context.Context
 	updateCancel context.CancelFunc
-
-	// Container cache for stateless querying
-	cachedContainersMu sync.RWMutex
-	cachedContainers   []*api.Container
-	cachedPods         []*api.PodSandbox
 }
 
 // updateRequest represents a background container update request
@@ -63,10 +58,12 @@ type updateRequest struct {
 }
 
 var (
-	pluginSocket string
-	logLevel     string
-	dryRun       bool
-	pluginIdx    string
+	pluginSocket    string
+	logLevel        string
+	dryRun          bool
+	pluginIdx       string
+	minSharedCPUs   int
+	strictAnnotated bool
 )
 
 func main() {
@@ -81,6 +78,8 @@ func main() {
 	rootCmd.Flags().StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Dry run mode (no actual cgroup changes)")
 	rootCmd.Flags().StringVar(&pluginIdx, "plugin-index", "99", "Plugin index for NRI registration (default: 99)")
+	rootCmd.Flags().IntVar(&minSharedCPUs, "min-shared-cpus", 1, "Minimum CPUs that must remain in the shared pool; exclusive reservations that would go below this are rejected (0 disables)")
+	rootCmd.Flags().BoolVar(&strictAnnotated, "strict-annotated-resources", false, "Reject annotated pods whose CPU limits do not match their cores-ids count (default: warn only)")
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -89,6 +88,8 @@ func main() {
 }
 
 func runPlugin(cmd *cobra.Command, args []string) error {
+	wlog.SetLevel(logLevel)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -108,6 +109,7 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 
 	// Initialize state manager
 	stateManager := state.NewManager()
+	stateManager.SetMinSharedCPUs(minSharedCPUs)
 
 	// Initialize CPU allocator
 	cpuAllocator, err := allocator.NewCPUAllocator(numaManager)
@@ -147,32 +149,12 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 	}
 	// For runtime-launched mode, don't set any options - stub derives name from argv[0]
 
-	// Create NRI stub
-	stub, err := stub.New(p, stubOptions...)
-	if err != nil {
-		return fmt.Errorf("failed to create NRI stub: %w", err)
-	}
-
-	p.stub = stub
-
-	// Set up the callback for debounced shared pool updates AFTER stub is initialized
+	// Set up the callback for debounced shared pool updates
 	stateManager.SetUpdateCallback(func(updates []*api.ContainerUpdate) {
 		p.queueBackgroundUpdate(updates, "debounced shared pool update")
 	})
 
-	// Set up container query callback to enable true stateless operation
-	stateManager.SetContainerQueryCallback(func() ([]*api.Container, error) {
-		// Query containers from the cached state maintained during Synchronize
-		return p.getCachedContainers()
-	})
-
-	// Set up pod-container query callback for proper classification
-	stateManager.SetPodContainerQueryCallback(func() ([]*api.PodSandbox, []*api.Container, error) {
-		// Query both pods and containers from cached state
-		return p.getCachedPodsAndContainers()
-	})
-
-	// Start background update processor AFTER stub is initialized
+	// Start background update processor
 	go p.processBackgroundUpdates()
 
 	// Ensure cleanup on exit
@@ -181,12 +163,68 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 		close(p.updateQueue)
 	}()
 
-	// Run the plugin
-	if err := stub.Run(ctx); err != nil {
-		return fmt.Errorf("plugin execution failed: %w", err)
-	}
+	// Supervised reconnect loop. The stub's default reaction to a lost NRI
+	// connection is os.Exit — fatal in runtime-launched mode, where containerd
+	// only launches plugins at startup and a dead plugin means silent,
+	// permanent loss of CPU management. Instead: tear the stub down, mark
+	// state unsynchronized, reconnect, and let the fresh Synchronize rebuild
+	// authoritative state. This also serves as a forced-resync primitive: any
+	// component (e.g. the update watchdog) can call p.stopStubForRecovery()
+	// to break a wedged connection and trigger a clean re-sync.
+	reconnectDelay := time.Second
+	for {
+		var st stub.Stub
+		onClose := func() {
+			wlog.Errorf("NRI connection closed; stopping stub for supervised reconnect")
+			if st != nil {
+				st.Stop()
+			}
+		}
+		st, err = stub.New(p, append(stubOptions, stub.WithOnClose(onClose))...)
+		if err != nil {
+			return fmt.Errorf("failed to create NRI stub: %w", err)
+		}
+		p.setStub(st)
+		stateManager.MarkUnsynchronized()
 
-	return nil
+		runErr := st.Run(ctx)
+		if ctx.Err() != nil {
+			return nil // shutting down
+		}
+
+		wlog.Errorf("NRI stub stopped (err: %v); reconnecting in %s — state will be rebuilt via Synchronize", runErr, reconnectDelay)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(reconnectDelay):
+		}
+		if reconnectDelay < 30*time.Second {
+			reconnectDelay *= 2
+		}
+	}
+}
+
+// setStub swaps the active NRI stub (reconnect loop) under a lock so the
+// background update worker never sees a torn value.
+func (p *plugin) setStub(st stub.Stub) {
+	p.stubMu.Lock()
+	defer p.stubMu.Unlock()
+	p.stub = st
+}
+
+func (p *plugin) getStub() stub.Stub {
+	p.stubMu.Lock()
+	defer p.stubMu.Unlock()
+	return p.stub
+}
+
+// stopStubForRecovery tears down the current NRI connection. Containerd fails
+// any RPC pending on it (releasing its NRI dispatch mutex if wedged) and the
+// reconnect loop re-registers and re-synchronizes.
+func (p *plugin) stopStubForRecovery() {
+	if st := p.getStub(); st != nil {
+		st.Stop()
+	}
 }
 
 // processBackgroundUpdates handles unsolicited container updates in a serialized manner
@@ -203,21 +241,21 @@ func (p *plugin) processBackgroundUpdates() {
 			}
 
 			// Safety check to prevent nil pointer dereference
-			if p.stub == nil {
-				fmt.Printf("WARNING: Stub not initialized, skipping %d background updates for %s\n", len(req.updates), req.operation)
+			if p.getStub() == nil {
+				wlog.Warnf("Stub not initialized, skipping %d background updates for %s", len(req.updates), req.operation)
 				if req.callback != nil {
 					req.callback(false) // Treat uninitialized stub as failure
 				}
 				continue
 			}
 
-			fmt.Printf("Processing %d background container updates for %s\n", len(req.updates), req.operation)
+			wlog.Infof("Processing %d background container updates for %s", len(req.updates), req.operation)
 			err := p.updateContainersWithWatchdog(req.updates, req.operation)
 			success := err == nil
 			if err != nil {
-				fmt.Printf("ERROR: Background UpdateContainers failed for %s: %v\n", req.operation, err)
+				wlog.Errorf("Background UpdateContainers failed for %s: %v", req.operation, err)
 			} else {
-				fmt.Printf("Successfully applied %d background updates for %s\n", len(req.updates), req.operation)
+				wlog.Infof("Successfully applied %d background updates for %s", len(req.updates), req.operation)
 			}
 
 			// Call the callback if provided
@@ -244,7 +282,12 @@ func (p *plugin) updateContainersWithWatchdog(updates []*api.ContainerUpdate, op
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.stub.UpdateContainers(updates)
+		st := p.getStub()
+		if st == nil {
+			done <- fmt.Errorf("no active NRI stub")
+			return
+		}
+		_, err := st.UpdateContainers(updates)
 		done <- err
 	}()
 
@@ -252,15 +295,15 @@ func (p *plugin) updateContainersWithWatchdog(updates []*api.ContainerUpdate, op
 	case err := <-done:
 		return err
 	case <-time.After(updateDeadline):
-		fmt.Printf("CRITICAL: UpdateContainers for %s blocked for %s — containerd NRI dispatch is likely deadlocked. "+
-			"Exiting so the connection teardown releases containerd's NRI mutex and the node recovers; "+
-			"state will be rebuilt via Synchronize on restart.\n", operation, updateDeadline)
-		// Dump all goroutine stacks to the log for post-mortem before dying
+		wlog.Errorf("CRITICAL: UpdateContainers for %s blocked for %s — containerd NRI dispatch is likely deadlocked. "+
+			"Tearing down the NRI connection: containerd's pending call fails, releasing its dispatch mutex, and the "+
+			"reconnect loop re-registers and rebuilds state via Synchronize.", operation, updateDeadline)
+		// Dump all goroutine stacks to the log for post-mortem
 		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
-		fmt.Printf("GOROUTINE DUMP:\n%s\n", buf[:n])
-		os.Exit(2)
-		return nil // unreachable
+		wlog.Errorf("GOROUTINE DUMP:\n%s", buf[:n])
+		p.stopStubForRecovery()
+		return fmt.Errorf("update watchdog fired for %s: connection torn down for recovery", operation)
 	}
 }
 
@@ -286,14 +329,14 @@ func (p *plugin) queueBackgroundUpdateWithCallback(updates []*api.ContainerUpdat
 
 	select {
 	case p.updateQueue <- req:
-		fmt.Printf("Queued %d container updates for background processing (%s)\n", len(updates), operation)
+		wlog.Infof("Queued %d container updates for background processing (%s)", len(updates), operation)
 	case <-p.updateCtx.Done():
-		fmt.Printf("Plugin shutting down, discarding %d updates for %s\n", len(updates), operation)
+		wlog.Infof("Plugin shutting down, discarding %d updates for %s", len(updates), operation)
 		if callback != nil {
 			callback(false) // Treat shutdown as failure
 		}
 	default:
-		fmt.Printf("WARNING: Update queue full, discarding %d updates for %s\n", len(updates), operation)
+		wlog.Warnf("Update queue full, discarding %d updates for %s", len(updates), operation)
 		if callback != nil {
 			callback(false) // Treat queue full as failure
 		}
@@ -303,104 +346,38 @@ func (p *plugin) queueBackgroundUpdateWithCallback(updates []*api.ContainerUpdat
 // NRI plugin interface implementations
 
 func (p *plugin) Configure(ctx context.Context, config, runtime, version string) (stub.EventMask, error) {
-	fmt.Printf("%s plugin configured (runtime: %s, version: %s)\n", pluginName, runtime, version)
+	wlog.Infof("%s plugin configured (runtime: %s, version: %s)", pluginName, runtime, version)
 	return p.mask, nil
 }
 
 func (p *plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
-	fmt.Printf("Synchronizing state with %d pods and %d containers\n", len(pods), len(containers))
+	wlog.Infof("Synchronizing state with %d pods and %d containers", len(pods), len(containers))
 
 	// CRITICAL FIX: Acquire global allocation lock to prevent races with ongoing allocations
 	// Synchronize() rebuilds the entire state, so it must be serialized with all other operations
 	p.state.GetAllocationLock().Lock()
 	defer p.state.GetAllocationLock().Unlock()
 
-	fmt.Printf("DEBUG: Synchronize() acquired global allocation lock\n")
-
-	// Cache the current state for stateless querying under the global lock
-	p.cachedContainersMu.Lock()
-	p.cachedContainers = containers
-	p.cachedPods = pods
-	p.cachedContainersMu.Unlock()
+	wlog.Debugf("Synchronize() acquired global allocation lock")
 
 	updates, err := p.state.Synchronize(pods, containers, p.allocator)
 	if err != nil {
 		return nil, fmt.Errorf("synchronization failed: %w", err)
 	}
 
-	fmt.Printf("DEBUG: Synchronize() completed successfully, releasing global allocation lock\n")
+	wlog.Debugf("Synchronize() completed successfully, releasing global allocation lock")
 	return updates, nil
 }
 
-// getCachedContainers returns the cached container state for stateless querying
-func (p *plugin) getCachedContainers() ([]*api.Container, error) {
-	p.cachedContainersMu.RLock()
-	defer p.cachedContainersMu.RUnlock()
-
-	if p.cachedContainers == nil {
-		return nil, fmt.Errorf("no cached containers available")
-	}
-
-	// Return a copy to avoid race conditions
-	result := make([]*api.Container, len(p.cachedContainers))
-	copy(result, p.cachedContainers)
-	return result, nil
-}
-
-// getCachedPodsAndContainers returns the cached pod and container state for stateless querying
-func (p *plugin) getCachedPodsAndContainers() ([]*api.PodSandbox, []*api.Container, error) {
-	p.cachedContainersMu.RLock()
-	defer p.cachedContainersMu.RUnlock()
-
-	if p.cachedContainers == nil || p.cachedPods == nil {
-		return nil, nil, fmt.Errorf("no cached pods/containers available")
-	}
-
-	// Return copies to avoid race conditions
-	pods := make([]*api.PodSandbox, len(p.cachedPods))
-	copy(pods, p.cachedPods)
-
-	containers := make([]*api.Container, len(p.cachedContainers))
-	copy(containers, p.cachedContainers)
-
-	return pods, containers, nil
-}
-
-// updateCachedContainers updates the cached container list when containers are added/removed
-func (p *plugin) updateCachedContainers(container *api.Container, isAdd bool) {
-	p.cachedContainersMu.Lock()
-	defer p.cachedContainersMu.Unlock()
-
-	if p.cachedContainers == nil {
-		if isAdd {
-			p.cachedContainers = []*api.Container{container}
-		}
-		return
-	}
-
-	if isAdd {
-		// Add container to cache
-		p.cachedContainers = append(p.cachedContainers, container)
-	} else {
-		// Remove container from cache
-		for i, cached := range p.cachedContainers {
-			if cached.Id == container.Id {
-				p.cachedContainers = append(p.cachedContainers[:i], p.cachedContainers[i+1:]...)
-				break
-			}
-		}
-	}
-}
-
 func (p *plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
-	fmt.Printf("Pod sandbox starting: %s/%s\n", pod.Namespace, pod.Name)
+	wlog.Infof("Pod sandbox starting: %s/%s", pod.Namespace, pod.Name)
 	return nil
 }
 
 func (p *plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	modeStr := containerPkg.DetermineContainerMode(pod, container)
 
-	fmt.Printf("DEBUG: CreateContainer called for %s container %s/%s (container %s)\n",
+	wlog.Debugf("CreateContainer called for %s container %s/%s (container %s)",
 		modeStr, pod.Namespace, pod.Name, safeShortID(container.Id))
 
 	// Note: We update cached containers after successful allocation, not here
@@ -418,41 +395,23 @@ func (p *plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 }
 
 func (p *plugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container, r *api.LinuxResources) ([]*api.ContainerUpdate, error) {
-	fmt.Printf("DEBUG: UpdateContainer called for container %s in pod %s/%s\n",
+	wlog.Debugf("UpdateContainer called for container %s in pod %s/%s",
 		safeShortID(container.Id), pod.Namespace, pod.Name)
 
-	// NEW STATELESS ARCHITECTURE: Use stateless update handling with global lock
-	update := p.state.StatelessUpdateContainer(container.Id)
-	if update == nil {
+	// In-place pod resize (InPlacePodVerticalScaling): reconcile the cpuset
+	// with the container's NEW resources instead of re-asserting the old one
+	forbidden := containerPkg.GetForbiddenCPUs(pod)
+	updates, err := p.state.ResizeContainer(pod, container, r, p.allocator, forbidden)
+	if err != nil {
+		wlog.Errorf("Resize of container %s failed: %v", safeShortID(container.Id), err)
+		return nil, err
+	}
+	if updates == nil {
 		// Container not managed by us, let NRI handle it
-		fmt.Printf("DEBUG: Container %s not managed, letting NRI handle\n", safeShortID(container.Id))
+		wlog.Debugf("Container %s not managed, letting NRI handle", safeShortID(container.Id))
 		return nil, nil
 	}
-
-	fmt.Printf("DEBUG: Returning CPU assignment %s for managed container %s\n",
-		update.Linux.Resources.Cpu.Cpus, safeShortID(container.Id))
-
-	return []*api.ContainerUpdate{update}, nil
-}
-
-// formatCPUListForUpdate formats CPU list based on container mode
-func formatCPUListForUpdate(cpus []int, mode string) string {
-	if len(cpus) == 0 {
-		return ""
-	}
-
-	// For annotated containers, use comma-separated format to ensure NRI compatibility
-	if mode == "annotated" {
-		sort.Ints(cpus)
-		strs := make([]string, len(cpus))
-		for i, cpu := range cpus {
-			strs[i] = fmt.Sprintf("%d", cpu)
-		}
-		return strings.Join(strs, ",")
-	}
-
-	// For other containers, use the standard format from numa package
-	return numa.FormatCPUList(cpus)
+	return updates, nil
 }
 
 // safeShortID safely truncates a container ID to 12 characters for logging
@@ -469,13 +428,10 @@ func safeShortID(id string) string {
 // waiting for RemoveContainer would leak exclusive CPUs. releaseContainer is
 // idempotent, so the later RemoveContainer for the same ID is a no-op.
 func (p *plugin) StopContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) ([]*api.ContainerUpdate, error) {
-	fmt.Printf("Stopping container %s in pod %s/%s\n", container.Name, pod.Namespace, pod.Name)
+	wlog.Infof("Stopping container %s in pod %s/%s", container.Name, pod.Namespace, pod.Name)
 
 	p.state.GetAllocationLock().Lock()
 	defer p.state.GetAllocationLock().Unlock()
-
-	// Update cached containers to remove the container for stateless querying
-	p.updateCachedContainers(container, false)
 
 	// Release reservations; the resulting shared pool updates ride the
 	// StopContainer response so containerd applies them itself
@@ -487,7 +443,7 @@ func (p *plugin) StopContainer(ctx context.Context, pod *api.PodSandbox, contain
 }
 
 func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
-	fmt.Printf("Removing container %s from pod %s/%s\n", container.Name, pod.Namespace, pod.Name)
+	wlog.Infof("Removing container %s from pod %s/%s", container.Name, pod.Namespace, pod.Name)
 	return p.releaseContainer(container, "removal")
 }
 
@@ -499,10 +455,7 @@ func (p *plugin) releaseContainer(container *api.Container, reason string) error
 	p.state.GetAllocationLock().Lock()
 	defer p.state.GetAllocationLock().Unlock()
 
-	fmt.Printf("DEBUG: releaseContainer(%s) acquired global allocation lock for container %s\n", reason, safeShortID(container.Id))
-
-	// Update cached containers to remove the container for stateless querying
-	p.updateCachedContainers(container, false)
+	wlog.Debugf("releaseContainer(%s) acquired global allocation lock for container %s", reason, safeShortID(container.Id))
 
 	// Release resources and trigger shared pool update via background processing
 	updates, err := p.state.RemoveContainer(container.Id, p.allocator)
@@ -515,20 +468,64 @@ func (p *plugin) releaseContainer(container *api.Container, reason string) error
 		p.queueBackgroundUpdate(updates, "container "+reason)
 	}
 
-	fmt.Printf("DEBUG: releaseContainer(%s) completed successfully, releasing global allocation lock\n", reason)
+	wlog.Debugf("releaseContainer(%s) completed successfully, releasing global allocation lock", reason)
 	return nil
 }
 
 // Helper methods for container mode determination and handling
 
+// validateAnnotatedResources checks that an annotated pod's CPU limits match
+// its cores-ids count. The kube-scheduler only accounts requests/limits — an
+// annotation reserving more CPUs than the pod requests over-commits the node,
+// and a later bound-but-unallocatable pod wedges in a CreateContainerError
+// retry loop forever (it is never rescheduled). Returns an error in strict
+// mode; otherwise the caller logs the returned warning.
+func validateAnnotatedResources(pod *api.PodSandbox, container *api.Container) (string, error) {
+	cpuList, ok := pod.Annotations[state.WekaAnnotation]
+	if !ok {
+		return "", nil
+	}
+	cpus, err := numa.ParseCPUList(cpuList)
+	if err != nil {
+		return "", nil // invalid annotations are rejected downstream with a better error
+	}
+
+	limitMatches := false
+	if container.Linux != nil && container.Linux.Resources != nil && container.Linux.Resources.Cpu != nil {
+		cpu := container.Linux.Resources.Cpu
+		if cpu.Quota != nil && cpu.Period != nil && cpu.Period.GetValue() > 0 &&
+			cpu.Quota.GetValue() == int64(len(cpus))*int64(cpu.Period.GetValue()) {
+			limitMatches = true
+		}
+	}
+	if limitMatches {
+		return "", nil
+	}
+
+	msg := fmt.Sprintf("annotated pod %s/%s reserves %d CPUs (%s) but its CPU limits do not match; "+
+		"the scheduler cannot account for this reservation and may over-commit the node "+
+		"(set limits.cpu=%d to fix, or run the plugin with --strict-annotated-resources to reject such pods)",
+		pod.Namespace, pod.Name, len(cpus), cpuList, len(cpus))
+	if strictAnnotated {
+		return "", fmt.Errorf("%s", msg)
+	}
+	return msg, nil
+}
+
 // handleAnnotatedContainer uses the memory-based architecture with proper synchronization
 func (p *plugin) handleAnnotatedContainer(pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	fmt.Printf("DEBUG: Handling annotated container %s with synchronized architecture\n", safeShortID(container.Id))
+	wlog.Debugf("Handling annotated container %s with synchronized architecture", safeShortID(container.Id))
+
+	if warn, err := validateAnnotatedResources(pod, container); err != nil {
+		return nil, nil, err
+	} else if warn != "" {
+		wlog.Warnf("%s", warn)
+	}
 
 	// Use memory-based allocation method with proper synchronization and global locking
 	adjustment, updates, err := p.state.AllocateAnnotated(pod, container, p.allocator)
 	if err != nil {
-		fmt.Printf("DEBUG: Stateless annotated allocation failed for container %s: %v\n", safeShortID(container.Id), err)
+		wlog.Debugf("Stateless annotated allocation failed for container %s: %v", safeShortID(container.Id), err)
 		return nil, nil, err
 	}
 
@@ -554,9 +551,7 @@ func (p *plugin) handleAnnotatedContainer(pod *api.PodSandbox, container *api.Co
 			updatedContainer.Linux.Resources.Cpu.Cpus = adjustment.Linux.Resources.Cpu.Cpus
 		}
 
-		// Update the cache with the allocated CPU assignment
-		p.updateCachedContainers(updatedContainer, true)
-		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n",
+		wlog.Debugf("Updated cached containers after successful allocation for %s with CPUs: %s",
 			safeShortID(container.Id), updatedContainer.Linux.Resources.Cpu.Cpus)
 	}
 
@@ -565,64 +560,30 @@ func (p *plugin) handleAnnotatedContainer(pod *api.PodSandbox, container *api.Co
 	// plugin-initiated update RPCs during create bursts deadlock against
 	// containerd's NRI event dispatch.
 	if len(updates) > 0 {
-		fmt.Printf("DEBUG: Returning %d updates with CreateContainer response for annotated container %s\n",
+		wlog.Debugf("Returning %d updates with CreateContainer response for annotated container %s",
 			len(updates), safeShortID(container.Id))
 	}
 
-	fmt.Printf("DEBUG: Successfully handled annotated container %s\n", safeShortID(container.Id))
+	wlog.Debugf("Successfully handled annotated container %s", safeShortID(container.Id))
 	return adjustment, updates, nil
 }
 
 // Remove old deprecated method
 
-// handleAnnotatedContainerWithReallocation handles annotated containers with potential live reallocation
-// This is now the fallback method when atomic allocation fails due to conflicts
-func (p *plugin) handleAnnotatedContainerWithReallocation(pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	// For annotated containers, try allocation with potential live reallocation
-	adjustment, updates, err := p.state.AllocateAnnotatedWithReallocation(pod, p.allocator)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	// Queue live reallocation updates for background processing (async, no blocking)
-	if len(updates) > 0 {
-		fmt.Printf("Queuing %d live reallocation updates for annotated container %s\n", len(updates), container.Name)
-		// CRITICAL FIX: Only apply reallocation plan after updates succeed
-		// For now, queue updates and let them apply the plan on success
-		p.queueBackgroundUpdateWithCallback(updates, "live reallocation", func(success bool) {
-			if success {
-				p.state.ApplySuccessfulReallocation()
-				fmt.Printf("Applied reallocation plan after successful background updates\n")
-			} else {
-				p.state.ClearPendingReallocation()
-				fmt.Printf("Cleared pending reallocation plan due to failed background updates\n")
-			}
-		})
-		fmt.Printf("Queued live reallocation updates for background processing\n")
-	}
-
-	// Record the successful allocation with proper reference counting for annotated containers
-	// Note: In the reallocation case, the allocation has already been recorded in AllocateAnnotatedWithReallocation
-	// so we don't need to record it again here
-
-	// Return adjustment only, since updates have been applied already
-	return adjustment, nil, nil
-}
-
 // handleIntegerContainer uses the memory-based architecture with proper synchronization
 func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	fmt.Printf("DEBUG: Handling integer container %s with synchronized architecture\n", safeShortID(container.Id))
+	wlog.Debugf("Handling integer container %s with synchronized architecture", safeShortID(container.Id))
 
 	// Get forbidden CPUs from annotation (should never use these)
 	forbidden := containerPkg.GetForbiddenCPUs(pod)
 
-	fmt.Printf("DEBUG: Integer container %s - forbidden CPUs from annotation: %v\n",
+	wlog.Debugf("Integer container %s - forbidden CPUs from annotation: %v",
 		safeShortID(container.Id), forbidden)
 
 	// Use memory-based allocation method with proper synchronization and global locking
 	adjustment, updates, err := p.state.AllocateInteger(pod, container, p.allocator, forbidden)
 	if err != nil {
-		fmt.Printf("DEBUG: Stateless integer allocation failed for container %s: %v\n", safeShortID(container.Id), err)
+		wlog.Debugf("Stateless integer allocation failed for container %s: %v", safeShortID(container.Id), err)
 		return nil, nil, err
 	}
 
@@ -655,13 +616,11 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 			updatedContainer.Linux.Resources.Cpu.Cpus = adjustment.Linux.Resources.Cpu.Cpus
 		}
 
-		// Update the cache with the allocated CPU assignment
-		p.updateCachedContainers(updatedContainer, true)
-		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n",
+		wlog.Debugf("Updated cached containers after successful allocation for %s with CPUs: %s",
 			safeShortID(container.Id), updatedContainer.Linux.Resources.Cpu.Cpus)
 	}
 
-	fmt.Printf("DEBUG: Successfully allocated integer container %s with CPUs: %v\n", safeShortID(container.Id), cpus)
+	wlog.Debugf("Successfully allocated integer container %s with CPUs: %v", safeShortID(container.Id), cpus)
 	// Shared pool updates ride the CreateContainer response so containerd
 	// applies them itself — plugin-initiated update RPCs during create bursts
 	// deadlock against containerd's NRI event dispatch.

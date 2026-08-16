@@ -27,6 +27,17 @@ podAnnotations: {}
 logLevel: info
 pluginIndex: "99"
 
+# Minimum CPUs that must remain in the shared pool for shared and system
+# workloads; exclusive reservations that would go below this are rejected at
+# container creation. 0 disables the floor.
+minSharedCPUs: 1
+
+# Reject annotated pods whose CPU limits do not match their cores-ids count.
+# Off by default (warn only): the kube-scheduler cannot account for annotated
+# reservations unless limits match, so enabling this prevents node
+# over-commit at the cost of requiring aligned pod specs.
+strictAnnotatedResources: false
+
 # NRI socket location on the host. containerd 2.x (and k3s >= v1.31) serve
 # NRI at /var/run/nri/nri.sock by default.
 hostPaths:

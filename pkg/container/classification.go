@@ -1,9 +1,9 @@
 package container
 
 import (
-	"fmt"
 	"github.com/containerd/nri/pkg/api"
 	"github.com/weka/nri-cpuset/pkg/numa"
+	"github.com/weka/nri-cpuset/pkg/wlog"
 	"sort"
 )
 
@@ -95,6 +95,16 @@ func DetermineContainerMode(pod *api.PodSandbox, container *api.Container) strin
 
 // GetForbiddenCPUs parses and validates the weka.io/forbid-core-ids annotation
 // Returns empty slice if annotation is not present or invalid
+// IntegerCPUCount returns the whole-CPU limit of a container with integer
+// semantics, or 0 when the container does not classify as integer.
+func IntegerCPUCount(container *api.Container) int {
+	if !HasIntegerSemantics(container) {
+		return 0
+	}
+	cpu := container.Linux.Resources.Cpu
+	return int(cpu.Quota.GetValue() / int64(cpu.Period.GetValue()))
+}
+
 func GetForbiddenCPUs(pod *api.PodSandbox) []int {
 	if pod.Annotations == nil {
 		return nil
@@ -109,7 +119,7 @@ func GetForbiddenCPUs(pod *api.PodSandbox) []int {
 		forbiddenCPUs, err := numa.ParseCPUList(forbidList)
 		if err != nil {
 			// If parsing fails, continue (ignore invalid annotation)
-			fmt.Printf("Warning: Failed to parse forbid-core-ids annotation '%s': %v\n", forbidList, err)
+			wlog.Warnf("Failed to parse forbid-core-ids annotation '%s': %v", forbidList, err)
 		} else {
 			cpus = append(cpus, forbiddenCPUs...)
 		}
@@ -122,7 +132,7 @@ func GetForbiddenCPUs(pod *api.PodSandbox) []int {
 		coresCPUs, err := numa.ParseCPUList(coresList)
 		if err != nil {
 			// If parsing fails, continue (ignore invalid annotation)
-			fmt.Printf("Warning: Failed to parse cores-ids annotation '%s': %v\n", coresList, err)
+			wlog.Warnf("Failed to parse cores-ids annotation '%s': %v", coresList, err)
 		} else {
 			cpus = append(cpus, coresCPUs...)
 		}

@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Regression tests for container lifecycle handling: CPU release on stop (not
@@ -164,6 +165,65 @@ var _ = Describe("Container Lifecycle E2E", Label("e2e", "parallel"), func() {
 				return err == nil && len(assigned) == int(nodeCapacity)
 			}, timeout, interval).Should(BeTrue(),
 				fmt.Sprintf("Main shared container should regain all %d CPUs after the init container released its %d exclusive CPUs", nodeCapacity, initCPUs))
+		})
+
+		It("should re-pin integer containers on in-place pod resize", func() {
+			By("Creating a 2-CPU integer pod")
+			makeResources := func(cpus string) *corev1.ResourceRequirements {
+				return &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse(cpus),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse(cpus),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+				}
+			}
+			pod := createTestPod("resize-integer", nil, makeResources("2"))
+			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			waitForPodRunning(createdPod.Name)
+
+			Eventually(func() int {
+				cpus, err := podCPUList(createdPod.Name)
+				if err != nil {
+					return -1
+				}
+				return len(cpus)
+			}, timeout, interval).Should(Equal(2), "Initial exclusive allocation should be 2 CPUs")
+
+			By("Resizing the pod in place to 4 CPUs")
+			patch := []byte(`{"spec":{"containers":[{"name":"test-container","resources":{"requests":{"cpu":"4","memory":"256Mi"},"limits":{"cpu":"4","memory":"256Mi"}}}]}}`)
+			_, err = kubeClient.CoreV1().Pods(testNamespace).Patch(ctx, createdPod.Name,
+				types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "resize")
+			if err != nil {
+				Skip(fmt.Sprintf("Cluster does not support the resize subresource: %v", err))
+			}
+
+			By("Verifying the cpuset grows to 4 exclusive CPUs")
+			Eventually(func() int {
+				cpus, err := podCPUList(createdPod.Name)
+				if err != nil {
+					return -1
+				}
+				return len(cpus)
+			}, timeout, interval).Should(Equal(4), "Resize must grow the exclusive cpuset, not just the CFS quota")
+
+			By("Resizing back down to 2 CPUs")
+			patch = []byte(`{"spec":{"containers":[{"name":"test-container","resources":{"requests":{"cpu":"2","memory":"256Mi"},"limits":{"cpu":"2","memory":"256Mi"}}}]}}`)
+			_, err = kubeClient.CoreV1().Pods(testNamespace).Patch(ctx, createdPod.Name,
+				types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "resize")
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() int {
+				cpus, err := podCPUList(createdPod.Name)
+				if err != nil {
+					return -1
+				}
+				return len(cpus)
+			}, timeout, interval).Should(Equal(2), "Shrink must release the excess exclusive CPUs")
 		})
 
 		It("should repair containers created while the plugin was down", func() {
