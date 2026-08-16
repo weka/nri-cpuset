@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/containerd/nri/pkg/stub"
@@ -116,7 +118,7 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 	// Create plugin instance with background update system
 	updateCtx, updateCancel := context.WithCancel(ctx)
 	p := &plugin{
-		mask:         api.MustParseEventMask("RunPodSandbox,CreateContainer,UpdateContainer,RemoveContainer"),
+		mask:         api.MustParseEventMask("RunPodSandbox,CreateContainer,UpdateContainer,StopContainer,RemoveContainer"),
 		state:        stateManager,
 		allocator:    cpuAllocator,
 		numa:         numaManager,
@@ -211,7 +213,7 @@ func (p *plugin) processBackgroundUpdates() {
 			}
 
 			fmt.Printf("Processing %d background container updates for %s\n", len(req.updates), req.operation)
-			_, err := p.stub.UpdateContainers(req.updates)
+			err := p.updateContainersWithWatchdog(req.updates, req.operation)
 			success := err == nil
 			if err != nil {
 				fmt.Printf("ERROR: Background UpdateContainers failed for %s: %v\n", req.operation, err)
@@ -224,6 +226,42 @@ func (p *plugin) processBackgroundUpdates() {
 				req.callback(success)
 			}
 		}
+	}
+}
+
+// updateContainersWithWatchdog performs a plugin-initiated UpdateContainers
+// call with a hard deadline. The NRI stub issues this RPC with
+// context.Background(), so if containerd's NRI dispatch is deadlocked (e.g. a
+// plugin-initiated update racing a container lifecycle event over containerd's
+// NRI mutex and a container status lock), the call blocks FOREVER and every
+// subsequent container create/stop/remove on the node freezes behind it —
+// workload pods and the plugin pod alike get stuck ContainerCreating or
+// Terminating. If the deadline expires, the only safe recovery is to exit:
+// closing the NRI connection fails containerd's side of the pending call,
+// releases its dispatch mutex, un-freezes the node, and the restarted plugin
+// re-synchronizes state from scratch.
+func (p *plugin) updateContainersWithWatchdog(updates []*api.ContainerUpdate, operation string) error {
+	const updateDeadline = 30 * time.Second // normal applies take milliseconds
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.stub.UpdateContainers(updates)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(updateDeadline):
+		fmt.Printf("CRITICAL: UpdateContainers for %s blocked for %s — containerd NRI dispatch is likely deadlocked. "+
+			"Exiting so the connection teardown releases containerd's NRI mutex and the node recovers; "+
+			"state will be rebuilt via Synchronize on restart.\n", operation, updateDeadline)
+		// Dump all goroutine stacks to the log for post-mortem before dying
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		fmt.Printf("GOROUTINE DUMP:\n%s\n", buf[:n])
+		os.Exit(2)
+		return nil // unreachable
 	}
 }
 
@@ -426,15 +464,43 @@ func safeShortID(id string) string {
 	return id[:12]
 }
 
-func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
-	fmt.Printf("Removing container %s from pod %s/%s\n", container.Name, pod.Namespace, pod.Name)
+// StopContainer releases the container's CPU reservations as soon as it stops.
+// Kubelet keeps exited containers around for GC/log retention (and evicted or
+// crash-looping pods may never see a CRI remove for the pod's lifetime), so
+// waiting for RemoveContainer would leak exclusive CPUs. releaseContainer is
+// idempotent, so the later RemoveContainer for the same ID is a no-op.
+func (p *plugin) StopContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) ([]*api.ContainerUpdate, error) {
+	fmt.Printf("Stopping container %s in pod %s/%s\n", container.Name, pod.Namespace, pod.Name)
 
-	// CRITICAL FIX: Acquire global allocation lock to prevent races
-	// RemoveContainer() modifies state and cache, so it must be serialized
 	p.state.GetAllocationLock().Lock()
 	defer p.state.GetAllocationLock().Unlock()
 
-	fmt.Printf("DEBUG: RemoveContainer() acquired global allocation lock for container %s\n", safeShortID(container.Id))
+	// Update cached containers to remove the container for stateless querying
+	p.updateCachedContainers(container, false)
+
+	// Release reservations; the resulting shared pool updates ride the
+	// StopContainer response so containerd applies them itself
+	updates, err := p.state.ReleaseContainer(container.Id, p.allocator)
+	if err != nil {
+		return nil, fmt.Errorf("container stop release failed: %w", err)
+	}
+	return updates, nil
+}
+
+func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
+	fmt.Printf("Removing container %s from pod %s/%s\n", container.Name, pod.Namespace, pod.Name)
+	return p.releaseContainer(container, "removal")
+}
+
+// releaseContainer frees a container's CPU reservations and cache entry.
+// Safe to call multiple times for the same container (stop then remove).
+func (p *plugin) releaseContainer(container *api.Container, reason string) error {
+	// CRITICAL FIX: Acquire global allocation lock to prevent races
+	// State and cache modifications must be serialized
+	p.state.GetAllocationLock().Lock()
+	defer p.state.GetAllocationLock().Unlock()
+
+	fmt.Printf("DEBUG: releaseContainer(%s) acquired global allocation lock for container %s\n", reason, safeShortID(container.Id))
 
 	// Update cached containers to remove the container for stateless querying
 	p.updateCachedContainers(container, false)
@@ -442,15 +508,15 @@ func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, conta
 	// Release resources and trigger shared pool update via background processing
 	updates, err := p.state.RemoveContainer(container.Id, p.allocator)
 	if err != nil {
-		return fmt.Errorf("container removal failed: %w", err)
+		return fmt.Errorf("container %s failed: %w", reason, err)
 	}
 
 	// Queue updates for background processing (async, no protocol violation)
 	if len(updates) > 0 {
-		p.queueBackgroundUpdate(updates, "container removal")
+		p.queueBackgroundUpdate(updates, "container "+reason)
 	}
 
-	fmt.Printf("DEBUG: RemoveContainer() completed successfully, releasing global allocation lock\n")
+	fmt.Printf("DEBUG: releaseContainer(%s) completed successfully, releasing global allocation lock\n", reason)
 	return nil
 }
 
@@ -495,16 +561,17 @@ func (p *plugin) handleAnnotatedContainer(pod *api.PodSandbox, container *api.Co
 			safeShortID(container.Id), updatedContainer.Linux.Resources.Cpu.Cpus)
 	}
 
-	// If we have reallocation updates, queue them for background processing
+	// Reallocation and shared pool updates ride the CreateContainer response so
+	// containerd applies them itself, before starting the new container —
+	// plugin-initiated update RPCs during create bursts deadlock against
+	// containerd's NRI event dispatch.
 	if len(updates) > 0 {
-		fmt.Printf("DEBUG: Queuing %d reallocation updates for annotated container %s\n", 
+		fmt.Printf("DEBUG: Returning %d updates with CreateContainer response for annotated container %s\n",
 			len(updates), safeShortID(container.Id))
-		
-		p.queueBackgroundUpdate(updates, "annotated container reallocation")
 	}
 
 	fmt.Printf("DEBUG: Successfully handled annotated container %s\n", safeShortID(container.Id))
-	return adjustment, nil, nil
+	return adjustment, updates, nil
 }
 
 // Remove old deprecated method
@@ -554,7 +621,7 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 		safeShortID(container.Id), forbidden)
 
 	// Use memory-based allocation method with proper synchronization and global locking
-	adjustment, err := p.state.AllocateInteger(pod, container, p.allocator, forbidden)
+	adjustment, updates, err := p.state.AllocateInteger(pod, container, p.allocator, forbidden)
 	if err != nil {
 		fmt.Printf("DEBUG: Stateless integer allocation failed for container %s: %v\n", safeShortID(container.Id), err)
 		return nil, nil, err
@@ -596,33 +663,23 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 	}
 
 	fmt.Printf("DEBUG: Successfully allocated integer container %s with CPUs: %v\n", safeShortID(container.Id), cpus)
-	return adjustment, nil, nil
+	// Shared pool updates ride the CreateContainer response so containerd
+	// applies them itself — plugin-initiated update RPCs during create bursts
+	// deadlock against containerd's NRI event dispatch.
+	return adjustment, updates, nil
 }
 
 // Remove old deprecated method
 
 func (p *plugin) handleSharedContainer(pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	// For shared containers, get all reserved CPUs (both annotated and integer)
-	reserved := p.state.GetReservedCPUs()
-
 	// Get forbidden CPUs from annotation
 	forbidden := containerPkg.GetForbiddenCPUs(pod)
 
-	// Use the new allocator method that respects forbidden CPUs for shared containers
-	cpus, _, err := p.allocator.AllocateContainerCPUsWithForbidden(pod, container, reserved, forbidden)
+	// Allocate through the state manager so the container is recorded and
+	// receives shared pool updates when the reserved set changes later
+	adjustment, err := p.state.AllocateShared(pod, container, p.allocator, forbidden)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	// Create the adjustment manually
-	adjustment := &api.ContainerAdjustment{
-		Linux: &api.LinuxContainerAdjustment{
-			Resources: &api.LinuxResources{
-				Cpu: &api.LinuxCPU{
-					Cpus: numa.FormatCPUList(cpus),
-				},
-			},
-		},
 	}
 
 	return adjustment, nil, nil

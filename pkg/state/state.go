@@ -38,7 +38,26 @@ type ContainerInfo struct {
 	CPUs      []int
 	PodID     string
 	PodUID    string
+	Forbidden []int // per-pod weka.io/forbid-core-ids, honored on every shared pool update
 	CreatedAt time.Time
+}
+
+// subtractCPUs returns pool minus forbidden, preserving order.
+func subtractCPUs(pool, forbidden []int) []int {
+	if len(forbidden) == 0 {
+		return pool
+	}
+	forbiddenSet := make(map[int]bool, len(forbidden))
+	for _, cpu := range forbidden {
+		forbiddenSet[cpu] = true
+	}
+	result := make([]int, 0, len(pool))
+	for _, cpu := range pool {
+		if !forbiddenSet[cpu] {
+			result = append(result, cpu)
+		}
+	}
+	return result
 }
 
 type Manager struct {
@@ -137,6 +156,40 @@ func (m *Manager) SetPodContainerQueryCallback(callback func() ([]*api.PodSandbo
 
 
 // scheduleSharedPoolUpdate schedules a debounced shared pool update
+// buildSharedPoolUpdatesLocked recomputes the shared pool and returns cpuset
+// updates for every recorded shared container whose per-pod forbidden CPUs are
+// subtracted. Caller must hold m.mu.
+func (m *Manager) buildSharedPoolUpdatesLocked(alloc Allocator) []*api.ContainerUpdate {
+	updates := make([]*api.ContainerUpdate, 0)
+	newSharedPool := m.computeSharedPool(alloc.GetOnlineCPUs())
+	if len(newSharedPool) == 0 {
+		return updates
+	}
+
+	for _, containerInfo := range m.byCID {
+		if containerInfo.Mode != ModeShared {
+			continue
+		}
+		containerPool := subtractCPUs(newSharedPool, containerInfo.Forbidden)
+		if len(containerPool) == 0 {
+			// Never leave a shared container with an empty cpuset
+			continue
+		}
+		updates = append(updates, &api.ContainerUpdate{
+			ContainerId: containerInfo.ID,
+			Linux: &api.LinuxContainerUpdate{
+				Resources: &api.LinuxResources{
+					Cpu: &api.LinuxCPU{
+						Cpus: numa.FormatCPUList(containerPool),
+					},
+				},
+			},
+		})
+		containerInfo.CPUs = containerPool
+	}
+	return updates
+}
+
 func (m *Manager) scheduleSharedPoolUpdate(alloc Allocator) {
 	const debounceDelay = 500 * time.Millisecond
 
@@ -166,25 +219,7 @@ func (m *Manager) scheduleSharedPoolUpdate(alloc Allocator) {
 		}
 
 		// Generate updates for all shared containers
-		updates := make([]*api.ContainerUpdate, 0)
-		newSharedPool := m.computeSharedPool(alloc.GetOnlineCPUs())
-
-		for _, containerInfo := range m.byCID {
-			if containerInfo.Mode == ModeShared && len(newSharedPool) > 0 {
-				update := &api.ContainerUpdate{
-					ContainerId: containerInfo.ID,
-					Linux: &api.LinuxContainerUpdate{
-						Resources: &api.LinuxResources{
-							Cpu: &api.LinuxCPU{
-								Cpus: numa.FormatCPUList(newSharedPool),
-							},
-						},
-					},
-				}
-				updates = append(updates, update)
-				containerInfo.CPUs = newSharedPool
-			}
-		}
+		updates := m.buildSharedPoolUpdatesLocked(alloc)
 
 		m.sharedPoolUpdatePending = false
 
@@ -270,9 +305,13 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 		// Record state atomically
 		m.mu.Lock()
 		m.recordAnnotatedContainerUnsafe(container, pod, result.CPUs)
+		// The reserved set grew, so running shared containers must be squeezed
+		// off the newly reserved CPUs (PRD 3.2). Returned synchronously so NRI
+		// applies them with the CreateContainer response.
+		updates := m.buildSharedPoolUpdatesLocked(alloc)
 		m.mu.Unlock()
-		
-		return adjustment, nil, nil
+
+		return adjustment, updates, nil
 	}
 
 	// STEP 3: Check if error is a conflict (can be resolved) vs invalid annotation (cannot be resolved)
@@ -308,6 +347,13 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 	if err != nil {
 		return nil, nil, fmt.Errorf("reallocation execution failed: %w", err)
 	}
+
+	// The reserved set changed; squeeze shared containers off the new CPUs.
+	// Combined with the reallocation updates so NRI applies everything with
+	// the CreateContainer response.
+	m.mu.Lock()
+	updates = append(updates, m.buildSharedPoolUpdatesLocked(alloc)...)
+	m.mu.Unlock()
 
 	fmt.Printf("DEBUG: Successfully planned reallocation of %d containers for annotated container %s\n", 
 		len(reallocationPlan), safeShortID(container.Id))
@@ -854,12 +900,22 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 				}
 			}
 
-			// If the current CPU assignment is unreasonable (too many CPUs compared to quota),
-			// treat this as a system container that shouldn't be managed as integer
+			// If the current CPU assignment is far wider than the quota, the
+			// container was almost certainly created while the plugin was down
+			// and inherited the node-wide cpuset. Skipping it would let its
+			// CPUs be handed out as "free" while it keeps running wide, so
+			// instead allocate a proper exclusive set now — the unconditional
+			// restriction update below applies it to the running container.
 			if expectedCPUCount > 0 && len(currentCPUs) > expectedCPUCount*4 {
-				fmt.Printf("DEBUG: Skipping container %s: has %d CPUs but expected ~%d (likely system container)\n",
+				fmt.Printf("DEBUG: Integer container %s has %d CPUs but expected ~%d (unrestricted cpuset, plugin was likely down at creation) - repairing with fresh allocation\n",
 					container.Id, len(currentCPUs), expectedCPUCount)
-				continue
+				reserved := m.getReservedCPUsUnsafe()
+				repairedCPUs, _, err := alloc.AllocateContainerCPUs(pod, container, reserved)
+				if err != nil {
+					fmt.Printf("ERROR: Failed to repair unrestricted integer container %s during sync: %v - skipping\n", container.Id, err)
+					continue
+				}
+				currentCPUs = repairedCPUs
 			}
 
 			fmt.Printf("DEBUG: Synchronizing integer container %s with existing CPUs %v (expected ~%d CPUs)\n",
@@ -971,25 +1027,29 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 			continue
 		}
 
+		forbidden := containerutil.GetForbiddenCPUs(pod)
+		containerPool := subtractCPUs(sharedPool, forbidden)
+
 		info := &ContainerInfo{
 			ID:        container.Id,
 			Mode:      ModeShared,
-			CPUs:      sharedPool,
+			CPUs:      containerPool,
 			PodID:     container.PodSandboxId,
 			PodUID:    pod.Uid,
+			Forbidden: forbidden,
 			CreatedAt: time.Now(),
 		}
 
 		m.byCID[container.Id] = info
 
 		// Create update for shared container to use current shared pool
-		if len(sharedPool) > 0 {
+		if len(containerPool) > 0 {
 			update := &api.ContainerUpdate{
 				ContainerId: container.Id,
 				Linux: &api.LinuxContainerUpdate{
 					Resources: &api.LinuxResources{
 						Cpu: &api.LinuxCPU{
-							Cpus: numa.FormatCPUList(sharedPool),
+							Cpus: numa.FormatCPUList(containerPool),
 						},
 					},
 				},
@@ -1033,19 +1093,36 @@ func (m *Manager) RecordContainer(container *api.Container, adjustment *api.Cont
 	}
 }
 
-func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.ContainerUpdate, error) {
+// ReleaseContainer frees a stopped container's reservations and returns the
+// resulting shared pool updates synchronously, so the caller can hand them to
+// NRI in the StopContainer response instead of issuing an update RPC that can
+// race containerd's event dispatch. Idempotent: unknown IDs are a no-op.
+func (m *Manager) ReleaseContainer(containerID string, alloc Allocator) ([]*api.ContainerUpdate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	info := m.byCID[containerID]
+	info := m.releaseContainerLocked(containerID)
 	if info == nil {
-		// ADD DEBUG LOG FOR MISSING CONTAINER
-		fmt.Printf("DEBUG: RemoveContainer called for unknown container %s (not in state)\n", safeShortID(containerID))
 		return nil, nil
 	}
+	if info.Mode == ModeShared {
+		// Releasing a shared container does not change the pool
+		return nil, nil
+	}
+	return m.buildSharedPoolUpdatesLocked(alloc), nil
+}
 
-	// ADD DEBUG LOG FOR REMOVAL START
-	fmt.Printf("DEBUG: RemoveContainer %s mode=%s CPUs=%v (before removal: intOwner=%d entries, annotRef=%d entries)\n", 
+// releaseContainerLocked releases a container's reservations and drops it from
+// state. Returns the released info, or nil if the container was unknown.
+// Caller must hold m.mu.
+func (m *Manager) releaseContainerLocked(containerID string) *ContainerInfo {
+	info := m.byCID[containerID]
+	if info == nil {
+		fmt.Printf("DEBUG: release called for unknown container %s (not in state)\n", safeShortID(containerID))
+		return nil
+	}
+
+	fmt.Printf("DEBUG: releasing container %s mode=%s CPUs=%v (before: intOwner=%d entries, annotRef=%d entries)\n",
 		safeShortID(containerID), info.Mode, info.CPUs, len(m.intOwner), len(m.annotRef))
 
 	// Release reservations with enhanced validation
@@ -1061,12 +1138,13 @@ func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.C
 			}
 		}
 	case ModeInteger:
-		// CRITICAL FIX: Validate CPU ownership before removal
+		// Only release CPUs this container actually owns — deleting another
+		// container's ownership entry would let its CPUs be double-allocated
 		for _, cpu := range info.CPUs {
 			if currentOwner := m.intOwner[cpu]; currentOwner != containerID {
-				fmt.Printf("WARNING: CPU %d ownership mismatch during removal - expected %s, found %s\n", 
+				fmt.Printf("WARNING: CPU %d ownership mismatch during removal - expected %s, found %s - leaving ownership intact\n",
 					cpu, safeShortID(containerID), safeShortID(currentOwner))
-				// Still remove it to prevent state corruption, but log the issue
+				continue
 			}
 			delete(m.intOwner, cpu)
 			fmt.Printf("DEBUG: Released integer CPU %d from container %s\n", cpu, safeShortID(containerID))
@@ -1080,12 +1158,22 @@ func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.C
 
 	delete(m.byCID, containerID)
 
-	// ADD DEBUG LOG FOR REMOVAL COMPLETE
-	fmt.Printf("DEBUG: RemoveContainer %s complete (after removal: intOwner=%d entries, annotRef=%d entries)\n", 
+	fmt.Printf("DEBUG: released container %s (after: intOwner=%d entries, annotRef=%d entries)\n",
 		safeShortID(containerID), len(m.intOwner), len(m.annotRef))
 
 	// CRITICAL FIX: Validate state consistency after removal
 	m.validateStateConsistency()
+
+	return info
+}
+
+func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.ContainerUpdate, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if info := m.releaseContainerLocked(containerID); info == nil {
+		return nil, nil
+	}
 
 	// If we have a callback set up, use debounced updates to prevent explosion during rapid deletions
 	if m.pendingUpdateCallback != nil {
@@ -1099,18 +1187,22 @@ func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.C
 
 	for _, containerInfo := range m.byCID {
 		if containerInfo.Mode == ModeShared && len(newSharedPool) > 0 {
+			containerPool := subtractCPUs(newSharedPool, containerInfo.Forbidden)
+			if len(containerPool) == 0 {
+				continue
+			}
 			update := &api.ContainerUpdate{
 				ContainerId: containerInfo.ID,
 				Linux: &api.LinuxContainerUpdate{
 					Resources: &api.LinuxResources{
 						Cpu: &api.LinuxCPU{
-							Cpus: numa.FormatCPUList(newSharedPool),
+							Cpus: numa.FormatCPUList(containerPool),
 						},
 					},
 				},
 			}
 			updates = append(updates, update)
-			containerInfo.CPUs = newSharedPool
+			containerInfo.CPUs = containerPool
 		}
 	}
 
@@ -1121,6 +1213,48 @@ func (m *Manager) GetReservedCPUs() []int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.getReservedCPUsUnsafe()
+}
+
+// AllocateShared allocates the shared pool (minus per-pod forbidden CPUs) for a
+// shared container and records it in state so later shared pool updates reach
+// it. Uses the same synchronization gate and global allocation lock as the
+// integer/annotated paths to avoid racing in-flight exclusive allocations.
+func (m *Manager) AllocateShared(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, error) {
+	m.waitForSynchronization()
+
+	m.allocationMu.Lock()
+	defer m.allocationMu.Unlock()
+
+	m.mu.RLock()
+	reserved := m.getReservedCPUsUnsafe()
+	m.mu.RUnlock()
+
+	cpus, _, err := alloc.AllocateContainerCPUsWithForbidden(pod, container, reserved, forbidden)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	m.byCID[container.Id] = &ContainerInfo{
+		ID:        container.Id,
+		Mode:      ModeShared,
+		CPUs:      cpus,
+		PodID:     container.PodSandboxId,
+		PodUID:    pod.Uid,
+		Forbidden: forbidden,
+		CreatedAt: time.Now(),
+	}
+	m.mu.Unlock()
+
+	return &api.ContainerAdjustment{
+		Linux: &api.LinuxContainerAdjustment{
+			Resources: &api.LinuxResources{
+				Cpu: &api.LinuxCPU{
+					Cpus: numa.FormatCPUList(cpus),
+				},
+			},
+		},
+	}, nil
 }
 
 // AtomicAllocateAndRecordAnnotated performs atomic allocation and state recording for annotated containers
@@ -1166,7 +1300,7 @@ func (m *Manager) AtomicAllocateAndRecordAnnotated(pod *api.PodSandbox, containe
 
 // AllocateInteger performs allocation of integer containers with proper synchronization
 // DESIGN PRINCIPLE: Wait for initial Synchronize(), then use in-memory state with global locking
-func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, error) {
+func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	// STEP 1: Wait for initial synchronization to complete
 	m.waitForSynchronization()
 	
@@ -1227,12 +1361,12 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 				}
 			}
 			if len(conflictCPUs) > 0 {
-				return nil, fmt.Errorf("integer container allocation rejected: conflicts with annotated containers on CPUs %v", conflictCPUs)
+				return nil, nil, fmt.Errorf("integer container allocation rejected: conflicts with annotated containers on CPUs %v", conflictCPUs)
 			}
 		}
 		
 		fmt.Printf("DEBUG: Integer allocation failed for container %s: %v\n", safeShortID(container.Id), err)
-		return nil, fmt.Errorf("failed to allocate CPUs: %w", err)
+		return nil, nil, fmt.Errorf("failed to allocate CPUs: %w", err)
 	}
 
 	// STEP 5: Validate no CPU ownership conflicts (double-check)
@@ -1254,7 +1388,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 	m.mu.RUnlock()
 
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("CPU conflict detected during integer allocation: CPUs %v already owned by %v", conflicts, conflictOwners)
+		return nil, nil, fmt.Errorf("CPU conflict detected during integer allocation: CPUs %v already owned by %v", conflicts, conflictOwners)
 	}
 
 	// STEP 6: Record allocation in internal state for consistency
@@ -1278,7 +1412,13 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 		m.intOwner[cpu] = container.Id
 		fmt.Printf("DEBUG: StatelessAllocateInteger - assigned CPU %d to container %s\n", cpu, safeShortID(container.Id))
 	}
-	
+
+	// The reserved set grew, so running shared containers must be squeezed off
+	// the newly exclusive CPUs (PRD 3.2). Returned synchronously so NRI applies
+	// them as part of the CreateContainer response — plugin-initiated update
+	// RPCs during create bursts deadlock against containerd's event dispatch.
+	updates := m.buildSharedPoolUpdatesLocked(alloc)
+
 	m.mu.Unlock()
 	
 	fmt.Printf("DEBUG: StatelessAllocateInteger - recorded container %s in state with CPUs %v\n", safeShortID(container.Id), cpus)
@@ -1296,7 +1436,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 
 	fmt.Printf("DEBUG: Successfully allocated integer container %s with CPUs %v\n", safeShortID(container.Id), cpus)
 	fmt.Printf("DEBUG: TRUE STATELESS - allocation recorded by NRI, will be discovered in next query\n")
-	return adjustment, nil
+	return adjustment, updates, nil
 }
 
 // StatelessAllocateAnnotated - compatibility wrapper for old name
@@ -1306,12 +1446,14 @@ func (m *Manager) StatelessAllocateAnnotated(pod *api.PodSandbox, container *api
 
 // StatelessAllocateInteger - compatibility wrapper for old name
 func (m *Manager) StatelessAllocateInteger(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, error) {
-	return m.AllocateInteger(pod, container, alloc, forbidden)
+	adjustment, _, err := m.AllocateInteger(pod, container, alloc, forbidden)
+	return adjustment, err
 }
 
 // AtomicAllocateAndRecordInteger - DEPRECATED, kept for backward compatibility
 func (m *Manager) AtomicAllocateAndRecordInteger(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, error) {
-	return m.AllocateInteger(pod, container, alloc, forbidden)
+	adjustment, _, err := m.AllocateInteger(pod, container, alloc, forbidden)
+	return adjustment, err
 }
 
 func (m *Manager) GetIntegerReservedCPUs() []int {
