@@ -1,18 +1,21 @@
 apiVersion: v2
 name: weka-nri-cpuset
-description: A Helm chart for Weka NRI CPU/NUMA Placement Component
+description: Weka NRI CPU/NUMA placement plugin - precise CPU pinning, exclusive integer allocation, and live shared-pool management for Kubernetes nodes
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+# version and appVersion are stamped at release time by the .dagger packaging
+# (chart version == appVersion == image tag == release semver); the values
+# below are development placeholders.
+version: 0.1.0
+appVersion: "0.1.0"
 keywords:
 - weka
 - nri
 - cpuset
 - numa
 - kubernetes
-home: https://github.com/weka/nri-cpuset
+home: https://github.com/wekafs/weka-nri-cpuset
 sources:
-- https://github.com/weka/nri-cpuset
+- https://github.com/wekafs/weka-nri-cpuset
 maintainers:
 - name: Weka Team
   email: support@weka.io

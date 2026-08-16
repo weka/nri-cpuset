@@ -1,8 +1,12 @@
-# Default values for weka-nri-cpuset
-image:
-  repository: weka/nri-cpuset
-  pullPolicy: Always
-  tag: "latest"
+# Default values for weka-nri-cpuset.
+#
+# imageRepository is synced to the actual publish target and imageTag falls
+# back to the chart's appVersion at release packaging time (see .dagger) —
+# installing a released chart with no overrides deploys exactly the image it
+# was packaged with.
+imageRepository: quay.io/weka.io/weka-nri-cpuset
+imageTag: ""
+imagePullPolicy: IfNotPresent
 
 imagePullSecrets: []
 
@@ -19,20 +23,35 @@ serviceAccount:
 
 podAnnotations: {}
 
-podSecurityContext:
-  # Since we need privileged access for cgroup operations
-  privileged: true
+# Plugin settings (passed as command-line flags)
+logLevel: info
+pluginIndex: "99"
 
-securityContext:
-  privileged: true
+# NRI socket location on the host. containerd 2.x (and k3s >= v1.31) serve
+# NRI at /var/run/nri/nri.sock by default.
+hostPaths:
+  nriSocket: /var/run/nri
+  sysfs: /sys
+  proc: /proc
+
+# The plugin sits in the container-creation path: an evicted or CPU-throttled
+# plugin stalls container lifecycle on the node. Hence node-critical priority
+# and no CPU limit by default.
+priorityClassName: system-node-critical
 
 resources:
-  limits:
-    cpu: 500m
-    memory: 128Mi
   requests:
     cpu: 100m
     memory: 64Mi
+  limits:
+    memory: 2Gi
+
+# Roll node-by-node: restarting every plugin at once creates a cluster-wide
+# window where new containers start unpinned until Synchronize repairs them.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
 
 nodeSelector:
   kubernetes.io/os: linux
@@ -44,27 +63,3 @@ tolerations:
     effect: NoExecute
 
 affinity: {}
-
-config:
-  plugin:
-    name: "weka-cpuset"
-    index: "200"
-    socket: "/run/containerd/nri/nri.sock"
-  
-  logging:
-    level: "info"
-    format: "json"
-  
-  cpu:
-    validate_topology: true
-    min_shared_cpus: 1
-  
-  numa:
-    enable_memory_placement: true
-    fallback_to_node0: true
-
-# Host paths for NRI and system information
-hostPaths:
-  nriSocket: "/run/containerd/nri"
-  sysfs: "/sys"
-  proc: "/proc"

@@ -1,234 +1,138 @@
-name: Build and Release
+name: release
+
+# On every push to main: derive the next semver from Conventional Commits
+# (feat: -> minor, fix: -> patch, BREAKING CHANGE/! -> major), publish the
+# image + Helm chart under that semver via the repo's own Dagger module
+# (overriding the local content-hash v999.0.0-<sha12> scheme), and create a
+# GitHub Release with install instructions and the plugin binaries for
+# direct host installation.
+#
+# Chart version == chart appVersion == image tag == the release semver; the
+# chart is packaged pinned to the exact just-published image (see .dagger).
+#
+# No release is cut when no feat/fix/breaking commits landed since the last
+# tag (docs/chore/ci-only pushes are silent).
 
 on:
   push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+    branches: [main]
 
 permissions:
   contents: write
-  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  analyze-commits:
-    runs-on: ubuntu-latest
-    outputs:
-      should-release: ${{ steps.semantic.outputs.should-release }}
-      release-type: ${{ steps.semantic.outputs.release-type }}
-      next-version: ${{ steps.semantic.outputs.next-version }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Analyze commits for semantic versioning
-        id: semantic
-        run: |
-          # Get commits since last tag or beginning if no tags
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -n "$LAST_TAG" ]; then
-            COMMITS=$(git log ${LAST_TAG}..HEAD --oneline)
-          else
-            COMMITS=$(git log --oneline)
-          fi
-          
-          echo "Analyzing commits:"
-          echo "$COMMITS"
-          
-          # Check for semantic commit patterns
-          FEAT_COUNT=$(echo "$COMMITS" | grep -E "^[a-f0-9]+ feat(\(.+\))?: " | wc -l || echo "0")
-          FIX_COUNT=$(echo "$COMMITS" | grep -E "^[a-f0-9]+ fix(\(.+\))?: " | wc -l || echo "0")
-          BREAK_COUNT=$(echo "$COMMITS" | grep -E "^[a-f0-9]+ .+!(\(.+\))?: " | wc -l || echo "0")
-          CHORE_COUNT=$(echo "$COMMITS" | grep -E "^[a-f0-9]+ chore(\(.+\))?: " | wc -l || echo "0")
-          DOCS_COUNT=$(echo "$COMMITS" | grep -E "^[a-f0-9]+ docs(\(.+\))?: " | wc -l || echo "0")
-          
-          echo "Found commits: feat=$FEAT_COUNT, fix=$FIX_COUNT, breaking=$BREAK_COUNT, chore=$CHORE_COUNT, docs=$DOCS_COUNT"
-          
-          # Determine release type
-          SHOULD_RELEASE="false"
-          RELEASE_TYPE=""
-          
-          if [ $BREAK_COUNT -gt 0 ]; then
-            SHOULD_RELEASE="true"
-            RELEASE_TYPE="major"
-          elif [ $FEAT_COUNT -gt 0 ]; then
-            SHOULD_RELEASE="true"
-            RELEASE_TYPE="minor"
-          elif [ $FIX_COUNT -gt 0 ]; then
-            SHOULD_RELEASE="true"
-            RELEASE_TYPE="patch"
-          elif [ $CHORE_COUNT -gt 0 ] || [ $DOCS_COUNT -gt 0 ]; then
-            SHOULD_RELEASE="true"
-            RELEASE_TYPE="patch"
-          fi
-          
-          # Calculate next version
-          CURRENT_VERSION="0.0.0"
-          if [ -n "$LAST_TAG" ]; then
-            CURRENT_VERSION=${LAST_TAG#v}
-          fi
-          
-          IFS='.' read -ra VERSION_PARTS <<< "$CURRENT_VERSION"
-          MAJOR=${VERSION_PARTS[0]:-0}
-          MINOR=${VERSION_PARTS[1]:-0}
-          PATCH=${VERSION_PARTS[2]:-0}
-          
-          case $RELEASE_TYPE in
-            major)
-              MAJOR=$((MAJOR + 1))
-              MINOR=0
-              PATCH=0
-              ;;
-            minor)
-              MINOR=$((MINOR + 1))
-              PATCH=0
-              ;;
-            patch)
-              PATCH=$((PATCH + 1))
-              ;;
-          esac
-          
-          NEXT_VERSION="$MAJOR.$MINOR.$PATCH"
-          
-          echo "should-release=$SHOULD_RELEASE" >> $GITHUB_OUTPUT
-          echo "release-type=$RELEASE_TYPE" >> $GITHUB_OUTPUT
-          echo "next-version=$NEXT_VERSION" >> $GITHUB_OUTPUT
-          
-          echo "Decision: should_release=$SHOULD_RELEASE, release_type=$RELEASE_TYPE, next_version=$NEXT_VERSION"
-
-  build:
-    runs-on: ubuntu-latest
-    needs: analyze-commits
-    if: needs.analyze-commits.outputs.should-release == 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Cache Go modules
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
-      - name: Download dependencies
-        run: go mod download
-
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run tests
-        run: make test
-
-      - name: Create build directory
-        run: |
-          rm -rf .temp
-          mkdir -p .temp
-
-      - name: Build Linux AMD64 binary
-        env:
-          GOOS: linux
-          GOARCH: amd64
-          CGO_ENABLED: "0"
-        run: |
-          go build -ldflags="-w -s" -o .temp/weka-cpuset-linux-amd64 ./cmd/weka-cpuset
-
-      - name: Build Linux ARM64 binary
-        env:
-          GOOS: linux
-          GOARCH: arm64
-          CGO_ENABLED: "0"
-        run: |
-          go build -ldflags="-w -s" -o .temp/weka-cpuset-linux-arm64 ./cmd/weka-cpuset
-
-      - name: Create checksums
-        run: |
-          cd .temp
-          ls -la
-          sha256sum weka-cpuset-linux-* > checksums.txt
-          cat checksums.txt
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: weka-cpuset-binaries
-          path: |
-            .temp/weka-cpuset-linux-amd64
-            .temp/weka-cpuset-linux-arm64
-            .temp/checksums.txt
-          retention-days: 1
-
   release:
     runs-on: ubuntu-latest
-    needs: [analyze-commits, build]
-    if: needs.analyze-commits.outputs.should-release == 'true' && github.ref == 'refs/heads/main'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # full history — the tag action walks commits since the last tag
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-go@v5
         with:
-          name: weka-cpuset-binaries
-          path: .temp/
+          go-version-file: go.mod
+          cache: true
 
-      - name: List downloaded artifacts
+      - uses: arduino/setup-task@v2
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Deliberately NOT `task verify`: that adds gofmt and -race, and a
+      # formatting slip should not block a release. The pull-request gate in
+      # ci.yml is where the stricter checks belong.
+      - name: Test
+        run: task test
+
+      - name: Compute next semver from Conventional Commits
+        id: semver
+        uses: mathieudutour/github-tag-action@v6.2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: false # no feat/fix/breaking since last tag -> no release
+          tag_prefix: v
+
+      - name: No release needed
+        if: steps.semver.outputs.new_tag == ''
+        run: echo "No feat/fix/BREAKING commits since ${{ steps.semver.outputs.previous_tag }} — skipping release."
+
+      - name: Log in to quay.io
+        if: steps.semver.outputs.new_tag != ''
+        run: echo "${{ secrets.QUAY_PASSWORD }}" | docker login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
+
+      - name: Install Dagger CLI
+        if: steps.semver.outputs.new_tag != ''
         run: |
-          echo "Contents of .temp/:"
-          ls -la .temp/
+          cd /usr/local
+          # Must match dagger.json's engineVersion.
+          curl -fsSL https://dl.dagger.io/dagger/install.sh | DAGGER_VERSION=0.21.7 sh
+          dagger version
 
-      - name: Generate changelog
-        id: changelog
+      - name: Build release binaries
+        if: steps.semver.outputs.new_tag != ''
+        # For the direct host installation path (deploy-plugin.sh /
+        # /opt/nri/plugins): linux amd64 + arm64.
         run: |
-          VERSION="v${{ needs.analyze-commits.outputs.next-version }}"
-          
-          # Get commits since last tag or beginning
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -n "$LAST_TAG" ]; then
-            COMMITS=$(git log ${LAST_TAG}..HEAD --oneline)
-          else
-            COMMITS=$(git log --oneline)
-          fi
-          
-          echo "## What's Changed" > changelog.md
-          echo "" >> changelog.md
-          
-          # Group commits by type
-          echo "$COMMITS" | grep -E "^[a-f0-9]+ feat(\(.+\))?: " | sed 's/^[a-f0-9]* /- /' >> changelog.md || true
-          echo "$COMMITS" | grep -E "^[a-f0-9]+ fix(\(.+\))?: " | sed 's/^[a-f0-9]* /- /' >> changelog.md || true
-          echo "$COMMITS" | grep -E "^[a-f0-9]+ chore(\(.+\))?: " | sed 's/^[a-f0-9]* /- /' >> changelog.md || true
-          echo "$COMMITS" | grep -E "^[a-f0-9]+ docs(\(.+\))?: " | sed 's/^[a-f0-9]* /- /' >> changelog.md || true
-          
-          echo "" >> changelog.md
-          echo "## Binaries" >> changelog.md
-          echo "" >> changelog.md
-          echo "- \`weka-cpuset-linux-amd64\` - Linux x86_64 binary" >> changelog.md
-          echo "- \`weka-cpuset-linux-arm64\` - Linux ARM64 binary" >> changelog.md
-          echo "- \`checksums.txt\` - SHA256 checksums for all binaries" >> changelog.md
-          
-          cat changelog.md
+          set -euo pipefail
+          VERSION="${{ steps.semver.outputs.new_tag }}"
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64; do
+            export GOOS="${target%/*}" GOARCH="${target#*/}"
+            CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+              -o "dist/weka-cpuset_${GOOS}_${GOARCH}" ./cmd/weka-cpuset
+          done
+          ls -lh dist/
 
-      - name: Create Release
+      - name: Publish image + chart under semver (dagger push-helm)
+        if: steps.semver.outputs.new_tag != ''
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          dagger call push-helm \
+            --source=. \
+            --helm-username=env://QUAY_USERNAME \
+            --helm-password=env://QUAY_PASSWORD \
+            --version "${{ steps.semver.outputs.new_tag }}"
+
+      - name: Create GitHub Release
+        if: steps.semver.outputs.new_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v${{ needs.analyze-commits.outputs.next-version }}"
-          name: "Release v${{ needs.analyze-commits.outputs.next-version }}"
-          body_path: changelog.md
-          files: |
-            .temp/weka-cpuset-linux-amd64
-            .temp/weka-cpuset-linux-arm64
-            .temp/checksums.txt
-          draft: false
-          prerelease: false
+          tag_name: ${{ steps.semver.outputs.new_tag }}
+          generate_release_notes: true
+          files: dist/weka-cpuset_*
+          body: |
+            ## Install
+
+            ### DaemonSet via Helm (recommended)
+
+            The chart is pinned to this release's image — no overrides needed:
+
+            ```
+            helm upgrade --install weka-nri-cpuset oci://quay.io/weka.io/helm/weka-nri-cpuset \
+              --version ${{ steps.semver.outputs.new_tag }} \
+              --namespace kube-system
+            ```
+
+            ```
+            docker pull quay.io/weka.io/weka-nri-cpuset:${{ steps.semver.outputs.new_tag }}
+            ```
+
+            ### Direct host installation
+
+            Plugin binaries (linux amd64/arm64) are attached below for the
+            runtime-launched deployment (`/opt/nri/plugins/99-weka-cpuset`),
+            which guarantees pinning from the first container after node boot:
+
+            ```
+            curl -fsSL https://github.com/${{ github.repository }}/releases/download/${{ steps.semver.outputs.new_tag }}/weka-cpuset_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
+              -o /opt/nri/plugins/99-weka-cpuset && chmod +x /opt/nri/plugins/99-weka-cpuset
+            ```
+
+            See the README for containerd/k3s NRI configuration and the
+            deployment-mode trade-offs.

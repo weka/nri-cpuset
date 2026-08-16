@@ -5,6 +5,10 @@ metadata:
   labels:
     {{- include "weka-nri-cpuset.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weka-nri-cpuset.selectorLabels" . | nindent 6 }}
@@ -22,16 +26,24 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "weka-nri-cpuset.serviceAccountName" . }}
-      securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      restartPolicy: Always
       hostNetwork: true
       hostPID: true
+      securityContext:
+        runAsUser: 0
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+            privileged: true
+          image: "{{ .Values.imageRepository }}:{{ .Values.imageTag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          args:
+            - "--socket={{ .Values.hostPaths.nriSocket }}/nri.sock"
+            - "--log-level={{ .Values.logLevel }}"
+            - "--plugin-index={{ .Values.pluginIndex }}"
           env:
             - name: NODE_NAME
               valueFrom:
@@ -39,15 +51,13 @@ spec:
                   fieldPath: spec.nodeName
           volumeMounts:
             - name: nri-socket
-              mountPath: /run/containerd/nri
+              mountPath: {{ .Values.hostPaths.nriSocket }}
             - name: sys-fs
               mountPath: /sys
               readOnly: true
             - name: proc
               mountPath: /proc
               readOnly: true
-            - name: config
-              mountPath: /etc/weka-nri-cpuset
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           livenessProbe:
@@ -77,9 +87,6 @@ spec:
           hostPath:
             path: {{ .Values.hostPaths.proc }}
             type: Directory
-        - name: config
-          configMap:
-            name: {{ include "weka-nri-cpuset.fullname" . }}-config
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -1,0 +1,46 @@
+name: ci
+
+# Pre-merge verification. `task verify` is the single definition of "this is
+# good": gofmt, go vet, and the unit suite under the race detector.
+# release.yml keeps its own lighter `task test` so a formatting slip cannot
+# block a release.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Supersede in-flight runs for the same ref; a stale PR run has no value.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # vendor/ is not committed, so the module cache is the source of truth.
+      # Downloading up front keeps the failure attributable if the proxy is
+      # unreachable, rather than surfacing inside a test run.
+      - name: Download dependencies
+        run: go mod download
+
+      - uses: arduino/setup-task@v2
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify (gofmt, vet, tests with -race)
+        run: task verify

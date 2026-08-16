@@ -1,0 +1,106 @@
+version: "3"
+
+# Developer and CI contract, aligned with wekai's flow: `task verify` is the
+# single definition of "this is good"; ci.yml runs it, and release.yml
+# publishes via the same .dagger module `task push` uses. The Makefile remains
+# for the older hack/ scripts but new work should go through tasks.
+
+vars:
+  REGISTRY: '{{.REGISTRY | default "quay.io/weka.io/weka-nri-cpuset"}}'
+  HELM_REGISTRY: '{{.HELM_REGISTRY | default "quay.io/weka.io/helm"}}'
+  TAG: '{{.TAG | default "dev"}}'
+  BINARY: weka-cpuset
+
+tasks:
+  help:
+    desc: "List available tasks"
+    cmds:
+      - task --list
+
+  build:
+    desc: "Build the plugin binary for the local platform"
+    cmds:
+      - go build -o {{.BINARY}} ./cmd/weka-cpuset
+
+  fmt:
+    desc: "Format Go source in place"
+    cmds:
+      - gofmt -l -w cmd pkg test
+
+  fmt-check:
+    desc: "Fail if any Go file is not gofmt'd (vendor/ is generated, excluded)"
+    cmds:
+      - |
+        out=$(gofmt -l cmd pkg test)
+        if [ -n "$out" ]; then echo "not gofmt'd:"; echo "$out"; exit 1; fi
+
+  vet:
+    desc: "go vet the whole module"
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: "Run the unit test suite (matches what release.yml gates on)"
+    cmds:
+      - go test ./pkg/... ./cmd/...
+
+  test:race:
+    desc: "Run the unit test suite with the race detector"
+    cmds:
+      - go test -race ./pkg/... ./cmd/...
+
+  verify:
+    desc: "Everything CI gates on: gofmt, vet, and the suite under -race"
+    cmds:
+      - task: fmt-check
+      - task: vet
+      - task: test:race
+
+  e2e:k3d:
+    desc: "Full e2e suite against a throwaway multi-node k3s-in-docker cluster (requires docker + k3d). SKIP_CLEANUP=true keeps the cluster."
+    cmds:
+      - ./hack/k3d-e2e.sh
+
+  e2e:live:
+    desc: "e2e suite against a live cluster (needs KUBECONFIG)"
+    cmds:
+      - ./hack/e2e-live.sh
+
+  stress:
+    desc: "Stress/chaos suite against a live cluster - sized for large nodes (needs KUBECONFIG)"
+    cmds:
+      - ./hack/stress-test.sh
+
+  clean:
+    desc: "Remove build artifacts"
+    cmds:
+      - rm -f {{.BINARY}}
+      - rm -rf dist .temp bin
+
+  # Three build paths, in increasing order of what they need:
+  #
+  #   image   plain docker build. No Dagger. Use when Dagger cannot run.
+  #   dist    image + packaged chart via the release's OWN code, no push,
+  #           no credentials. Needs a working Dagger engine.
+  #   push    the release itself: publishes image and chart. Credentials.
+
+  image:
+    desc: "Build the plugin image with plain docker build (no Dagger). TAG=... to override."
+    cmds:
+      - docker build -t {{.REGISTRY}}:{{.TAG}} .
+
+  dist:
+    desc: "Build the image and package the chart locally - no push, no credentials (dagger call build). Runs the SAME packaging a release does, so a chart checked here cannot differ from the published one."
+    cmds:
+      - dagger call build --source=. export --path=./dist
+
+  push:
+    desc: "Publish the image, then package+push the chart pinned to it (dagger call push-helm). Needs QUAY_USERNAME/QUAY_PASSWORD. Override REGISTRY=... and HELM_REGISTRY=... as needed."
+    cmds:
+      - >-
+        dagger call push-helm
+        --source=.
+        --registry="{{.REGISTRY}}"
+        --helm-registry="{{.HELM_REGISTRY}}"
+        --helm-username=env://QUAY_USERNAME
+        --helm-password=env://QUAY_PASSWORD
