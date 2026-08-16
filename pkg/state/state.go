@@ -88,6 +88,16 @@ type Manager struct {
 	// byCID -> ContainerInfo (reverse lookup)
 	byCID map[string]*ContainerInfo
 
+	// Two-phase allocation commit: reservations made at CreateContainer are
+	// recorded in the live maps immediately (concurrent allocations must see
+	// them) but tracked here until the runtime confirms the container was
+	// actually created (PostCreateContainer). If the create fails after our
+	// adjustment — another plugin errors, image missing, request timeout —
+	// no confirmation ever arrives, and the reservation is released when it
+	// expires instead of describing a world that never happened.
+	pendingConfirm        map[string]time.Time
+	pendingConfirmTimeout time.Duration
+
 	// Debouncing for shared pool updates during rapid container removals
 	sharedPoolUpdatePending bool
 	sharedPoolDebounceTimer *time.Timer
@@ -118,14 +128,56 @@ func (m *Manager) waitForSynchronization() {
 
 func NewManager() *Manager {
 	m := &Manager{
-		annotRef:     make(map[int]int),
-		intOwner:     make(map[int]string),
-		byCID:        make(map[string]*ContainerInfo),
-		synchronized: false,
+		annotRef:              make(map[int]int),
+		intOwner:              make(map[int]string),
+		byCID:                 make(map[string]*ContainerInfo),
+		pendingConfirm:        make(map[string]time.Time),
+		pendingConfirmTimeout: 30 * time.Second,
+		synchronized:          false,
 		// Note: We maintain state based on Synchronize() + incremental updates
 	}
 	m.syncCond = sync.NewCond(&m.mu)
 	return m
+}
+
+// ConfirmContainer promotes a pending allocation: the runtime reported the
+// container as actually created (PostCreateContainer), so its reservation is
+// now backed by reality.
+func (m *Manager) ConfirmContainer(containerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.pendingConfirm[containerID]; ok {
+		delete(m.pendingConfirm, containerID)
+		wlog.Debugf("Confirmed allocation for container %s", safeShortID(containerID))
+	}
+}
+
+// markPendingLocked records that a just-made allocation awaits runtime
+// confirmation. Caller must hold m.mu.
+func (m *Manager) markPendingLocked(containerID string) {
+	m.pendingConfirm[containerID] = time.Now().Add(m.pendingConfirmTimeout)
+}
+
+// expirePendingLocked releases reservations whose creates were never
+// confirmed within the timeout. Runs lazily at the start of allocations, so
+// an expired ghost reservation cannot starve real workloads for longer than
+// the confirmation window. Caller must hold m.mu (write).
+func (m *Manager) expirePendingLocked() {
+	if len(m.pendingConfirm) == 0 {
+		return
+	}
+	now := time.Now()
+	for cid, deadline := range m.pendingConfirm {
+		if !now.After(deadline) {
+			continue
+		}
+		delete(m.pendingConfirm, cid)
+		if m.byCID[cid] == nil {
+			continue
+		}
+		wlog.Warnf("Allocation for container %s was never confirmed by the runtime (create likely failed after our adjustment); releasing its reservation", safeShortID(cid))
+		m.releaseContainerLocked(cid)
+	}
 }
 
 // MarkUnsynchronized gates allocations until the next Synchronize completes.
@@ -310,10 +362,11 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 	wlog.Debugf("AllocateAnnotated acquired global lock for container %s", safeShortID(container.Id))
 
 	// STEP 3: Get current state from memory (synchronized from Synchronize() + incremental updates)
-	m.mu.RLock()
+	m.mu.Lock()
+	m.expirePendingLocked()
 	currentIntegerReserved := m.getIntegerReservedCPUsUnsafe()
 	currentAnnotatedReserved := m.getAnnotatedCPUsUnsafe()
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	wlog.Debugf("Memory state - integer reserved: %v, annotated reserved: %v", currentIntegerReserved, currentAnnotatedReserved)
 
@@ -339,6 +392,7 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 			return nil, nil, err
 		}
 		m.recordAnnotatedContainerUnsafe(container, pod, result.CPUs)
+		m.markPendingLocked(container.Id)
 		// The reserved set grew, so running shared containers must be squeezed
 		// off the newly reserved CPUs (PRD 3.2). Returned synchronously so NRI
 		// applies them with the CreateContainer response.
@@ -493,6 +547,7 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 	m.annotRef = make(map[int]int)
 	m.intOwner = make(map[int]string)
 	m.byCID = make(map[string]*ContainerInfo)
+	m.pendingConfirm = make(map[string]time.Time)
 	wlog.Debugf("CRITICAL DEBUG: Synchronize() STATE CLEARED - now: intOwner=%d entries, annotRef=%d entries, byCID=%d entries", len(m.intOwner), len(m.annotRef), len(m.byCID))
 	// Separate containers by type for prioritized processing
 	var annotatedContainers []*api.Container
@@ -894,6 +949,7 @@ func (m *Manager) ReleaseContainer(containerID string, alloc Allocator) ([]*api.
 // state. Returns the released info, or nil if the container was unknown.
 // Caller must hold m.mu.
 func (m *Manager) releaseContainerLocked(containerID string) *ContainerInfo {
+	delete(m.pendingConfirm, containerID)
 	info := m.byCID[containerID]
 	if info == nil {
 		wlog.Debugf("release called for unknown container %s (not in state)", safeShortID(containerID))
@@ -1006,9 +1062,10 @@ func (m *Manager) AllocateShared(pod *api.PodSandbox, container *api.Container, 
 	m.allocationMu.Lock()
 	defer m.allocationMu.Unlock()
 
-	m.mu.RLock()
+	m.mu.Lock()
+	m.expirePendingLocked()
 	reserved := m.getReservedCPUsUnsafe()
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	cpus, _, err := alloc.AllocateContainerCPUsWithForbidden(pod, container, reserved, forbidden)
 	if err != nil {
@@ -1025,6 +1082,7 @@ func (m *Manager) AllocateShared(pod *api.PodSandbox, container *api.Container, 
 		Forbidden: forbidden,
 		CreatedAt: time.Now(),
 	}
+	m.markPendingLocked(container.Id)
 	m.mu.Unlock()
 
 	return &api.ContainerAdjustment{
@@ -1061,11 +1119,12 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 	m.mu.RUnlock()
 
 	// STEP 3: Get current state from memory (synchronized from Synchronize() + incremental updates)
-	m.mu.RLock()
+	m.mu.Lock()
+	m.expirePendingLocked()
 	currentReserved := m.getReservedCPUsUnsafe()
 	currentAnnotated := m.getAnnotatedCPUsUnsafe()
 	floorErr := m.ensureSharedFloorLocked(alloc, containerutil.IntegerCPUCount(container))
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	if floorErr != nil {
 		return nil, nil, floorErr
 	}
@@ -1153,11 +1212,12 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 
 	m.byCID[container.Id] = info
 
-	// Record integer CPU ownership
+	// Record integer CPU ownership, pending runtime confirmation
 	for _, cpu := range cpus {
 		m.intOwner[cpu] = container.Id
 		wlog.Debugf("StatelessAllocateInteger - assigned CPU %d to container %s", cpu, safeShortID(container.Id))
 	}
+	m.markPendingLocked(container.Id)
 
 	// The reserved set grew, so running shared containers must be squeezed off
 	// the newly exclusive CPUs (PRD 3.2). Returned synchronously so NRI applies
@@ -1362,8 +1422,9 @@ func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annota
 		}
 	}
 
-	// Record the annotated container
+	// Record the annotated container, pending runtime confirmation
 	m.recordAnnotatedContainerUnsafe(annotatedContainer, pod, requestedCPUs)
+	m.markPendingLocked(annotatedContainer.Id)
 
 	m.mu.Unlock()
 

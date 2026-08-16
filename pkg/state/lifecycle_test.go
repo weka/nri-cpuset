@@ -1,6 +1,8 @@
 package state
 
 import (
+	"time"
+
 	"github.com/containerd/nri/pkg/api"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -342,6 +344,44 @@ var _ = Describe("Container lifecycle state handling", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("shared pool"))
 			Expect(manager.GetIntegerReservedCPUs()).To(HaveLen(4), "failed resize must not change state")
+		})
+	})
+
+	Describe("two-phase allocation commit", func() {
+		It("releases an unconfirmed reservation after the confirmation window", func() {
+			manager.pendingConfirmTimeout = 50 * time.Millisecond
+
+			intPod, intCtr := makeIntegerPodAndContainer("pod-i", "ctr-i", 6)
+			_, _, err := manager.AllocateInteger(intPod, intCtr, alloc, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(manager.GetIntegerReservedCPUs()).To(HaveLen(6))
+
+			// No PostCreateContainer arrives (create failed after our
+			// adjustment). Once expired, the next allocation reclaims the CPUs.
+			time.Sleep(80 * time.Millisecond)
+
+			intPod2, intCtr2 := makeIntegerPodAndContainer("pod-i2", "ctr-i2", 6)
+			_, _, err = manager.AllocateInteger(intPod2, intCtr2, alloc, nil)
+			Expect(err).ToNot(HaveOccurred(), "expired ghost reservation must not block a real allocation")
+			Expect(manager.GetContainerInfo("ctr-i")).To(BeNil(), "unconfirmed container must be released")
+			Expect(manager.GetIntegerReservedCPUs()).To(HaveLen(6))
+		})
+
+		It("keeps a confirmed reservation past the confirmation window", func() {
+			manager.pendingConfirmTimeout = 50 * time.Millisecond
+
+			intPod, intCtr := makeIntegerPodAndContainer("pod-i", "ctr-i", 6)
+			_, _, err := manager.AllocateInteger(intPod, intCtr, alloc, nil)
+			Expect(err).ToNot(HaveOccurred())
+			manager.ConfirmContainer("ctr-i")
+
+			time.Sleep(80 * time.Millisecond)
+
+			// A second 6-CPU allocation cannot fit in 8 CPUs when the first is kept
+			intPod2, intCtr2 := makeIntegerPodAndContainer("pod-i2", "ctr-i2", 6)
+			_, _, err = manager.AllocateInteger(intPod2, intCtr2, alloc, nil)
+			Expect(err).To(HaveOccurred(), "confirmed reservation must survive the window")
+			Expect(manager.GetContainerInfo("ctr-i")).ToNot(BeNil())
 		})
 	})
 

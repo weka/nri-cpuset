@@ -120,7 +120,7 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 	// Create plugin instance with background update system
 	updateCtx, updateCancel := context.WithCancel(ctx)
 	p := &plugin{
-		mask:         api.MustParseEventMask("RunPodSandbox,CreateContainer,UpdateContainer,StopContainer,RemoveContainer"),
+		mask:         api.MustParseEventMask("RunPodSandbox,CreateContainer,PostCreateContainer,UpdateContainer,StopContainer,RemoveContainer"),
 		state:        stateManager,
 		allocator:    cpuAllocator,
 		numa:         numaManager,
@@ -440,6 +440,15 @@ func (p *plugin) StopContainer(ctx context.Context, pod *api.PodSandbox, contain
 		return nil, fmt.Errorf("container stop release failed: %w", err)
 	}
 	return updates, nil
+}
+
+// PostCreateContainer confirms that a container our CreateContainer response
+// adjusted was actually created by the runtime. Until this arrives, the
+// container's reservation is held as pending and expires (is released) if the
+// create failed after our adjustment — see state.ConfirmContainer.
+func (p *plugin) PostCreateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
+	p.state.ConfirmContainer(container.Id)
+	return nil
 }
 
 func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
