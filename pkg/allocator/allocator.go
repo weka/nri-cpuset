@@ -41,6 +41,17 @@ func (a *CPUAllocator) GetOnlineCPUs() []int {
 	return append([]int(nil), a.onlineCPUs...)
 }
 
+// GetMemNodesForCPUs returns the NUMA memory nodes for a CPU set: the single
+// node when all CPUs share one, otherwise the union of involved nodes. Used
+// for annotated containers, whose memory is bound to their CPUs' nodes.
+func (a *CPUAllocator) GetMemNodesForCPUs(cpus []int) []int {
+	memNodes := a.numa.GetCPUNodesUnion(cpus)
+	if singleNode, isSingleNode := a.getSingleNUMANode(cpus); isSingleNode {
+		memNodes = []int{singleNode}
+	}
+	return memNodes
+}
+
 // AllocateExclusiveCPUsWithSiblings allocates CPUs with sibling preference
 func (a *CPUAllocator) AllocateExclusiveCPUsWithSiblings(count int, reserved []int) ([]int, error) {
 	if count <= 0 {

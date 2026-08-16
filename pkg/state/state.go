@@ -263,6 +263,8 @@ type Allocator interface {
 	HandleAnnotatedContainerWithIntegerConflictCheck(pod *api.PodSandbox, integerReserved []int) (*allocator.AllocationResult, error)
 	// Add method for checking reallocation feasibility
 	CanReallocateInteger(currentCPUs []int, conflictCPUs []int, allReserved []int) ([]int, bool)
+	// NUMA memory nodes covering a CPU set (for annotated memory binding)
+	GetMemNodesForCPUs(cpus []int) []int
 }
 
 // ReallocationPlan represents a plan for reallocating integer containers
@@ -2038,7 +2040,8 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 		allReserved = m.updateReservedSetForPlan(allReserved, container.CPUs, newCPUs)
 	}
 	
-	// Create adjustment for the annotated container
+	// Create adjustment for the annotated container, including NUMA memory
+	// binding — the reallocation path must match createAnnotatedAdjustment
 	adjustment := &api.ContainerAdjustment{
 		Linux: &api.LinuxContainerAdjustment{
 			Resources: &api.LinuxResources{
@@ -2048,7 +2051,10 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 			},
 		},
 	}
-	
+	if memNodes := alloc.GetMemNodesForCPUs(requestedCPUs); len(memNodes) > 0 {
+		adjustment.Linux.Resources.Cpu.Mems = numa.FormatCPUList(memNodes)
+	}
+
 	return plans, adjustment, nil
 }
 

@@ -220,6 +220,13 @@ func (t *TestAllocator) HandleAnnotatedContainerWithIntegerConflictCheck(pod *ap
 }
 
 // Mock allocator for testing - create a proper mock that works with the interface
+func (t *TestAllocator) GetMemNodesForCPUs(cpus []int) []int {
+	if len(cpus) == 0 {
+		return nil
+	}
+	return []int{0} // single NUMA node in tests
+}
+
 func newMockAllocator() *TestAllocator {
 	return &TestAllocator{
 		onlineCPUs: []int{0, 1, 2, 3, 4, 5, 6, 7}, // Mock 8 CPUs for testing
