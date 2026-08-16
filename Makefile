@@ -80,8 +80,12 @@ test: ## Run unit tests
 
 
 
+.PHONY: test-e2e-k3d
+test-e2e-k3d: ## Run e2e tests with k3d cluster (k3s-in-docker, RECOMMENDED for local/CI)
+	./hack/k3d-e2e.sh
+
 .PHONY: test-e2e-kind
-test-e2e-kind: ## Run e2e tests with kind cluster (RECOMMENDED)
+test-e2e-kind: ## Run e2e tests with kind cluster (stale — prefer test-e2e-k3d)
 	./hack/kind-e2e.sh
 
 .PHONY: test-e2e-live
