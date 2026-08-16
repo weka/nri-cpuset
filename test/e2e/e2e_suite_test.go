@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/weka/nri-cpuset/pkg/numa"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -420,6 +422,94 @@ func getPodCPUSet(podName string) (string, error) {
 	// Parse Cpus_allowed_list from /proc/self/status output
 	// This is simplified - in practice you'd need to parse the output
 	return string(output), nil
+}
+
+// podHasUnrestrictedMems reports whether the pod's Mems_allowed_list covers all
+// memory nodes present on its host (i.e. no NUMA memory binding was applied).
+// Comparing against the host's own node set keeps the check valid on
+// single-NUMA machines (e.g. docker-based test clusters), where the full set
+// is just "0", as well as on multi-NUMA hardware.
+func podHasUnrestrictedMems(podName string) bool {
+	pod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	out, err := execInPod(pod, []string{"sh", "-c",
+		"echo MEMS=$(awk '/Mems_allowed_list/{print $2}' /proc/self/status); " +
+			"echo ALL=$(cat /sys/devices/system/node/online 2>/dev/null || echo 0)"})
+	if err != nil {
+		return false
+	}
+	var mems, all string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "MEMS=") {
+			mems = strings.TrimPrefix(line, "MEMS=")
+		}
+		if strings.HasPrefix(line, "ALL=") {
+			all = strings.TrimPrefix(line, "ALL=")
+		}
+	}
+	if mems == "" || all == "" {
+		return false
+	}
+	memSet, err1 := numa.ParseCPUList(mems)
+	allSet, err2 := numa.ParseCPUList(all)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if len(memSet) != len(allSet) {
+		return false
+	}
+	sort.Ints(memSet)
+	sort.Ints(allSet)
+	for i := range memSet {
+		if memSet[i] != allSet[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// podCPUList returns the pod's Cpus_allowed_list as a parsed CPU slice.
+func podCPUList(podName string) ([]int, error) {
+	output, err := getPodCPUSet(podName)
+	if err != nil {
+		return nil, err
+	}
+	cpuList, err := extractCPUList(output)
+	if err != nil {
+		return nil, err
+	}
+	return parseCPUListForOverlapTest(cpuList)
+}
+
+// disjointCPUs reports whether a and b share no CPUs.
+func disjointCPUs(a, b []int) bool {
+	set := make(map[int]bool, len(a))
+	for _, cpu := range a {
+		set[cpu] = true
+	}
+	for _, cpu := range b {
+		if set[cpu] {
+			return false
+		}
+	}
+	return true
+}
+
+// containsAllCPUs reports whether set contains every CPU in subset.
+func containsAllCPUs(set, subset []int) bool {
+	m := make(map[int]bool, len(set))
+	for _, cpu := range set {
+		m[cpu] = true
+	}
+	for _, cpu := range subset {
+		if !m[cpu] {
+			return false
+		}
+	}
+	return true
 }
 
 func execInPod(pod *corev1.Pod, command []string) ([]byte, error) {

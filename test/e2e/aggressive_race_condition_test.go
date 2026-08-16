@@ -21,16 +21,29 @@ var _ = Describe("Aggressive Race Condition Tests", Label("e2e", "parallel"), fu
 		It("should handle simultaneous integer container creation without CPU overlap", func() {
 			By("Creating multiple integer containers simultaneously")
 			
-			// Create 5 integer containers with varying CPU requirements
+			// Create 5 integer containers with varying CPU requirements.
+			// Sizes are scaled from the historical 64-CPU sizing to the
+			// node's actual capacity so all pods can schedule on small
+			// (e.g. docker-based) nodes as well as large hardware.
+			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			nodeAlloc := int(node.Status.Allocatable.Cpu().Value())
+			scaleCPUs := func(n int) int {
+				v := n * nodeAlloc / 64
+				if v < 1 {
+					v = 1
+				}
+				return v
+			}
 			podConfigs := []struct{
 				name string
 				cpus int
 			}{
-				{"race-client", 5},
-				{"race-compute", 12}, 
-				{"race-drive", 7},
-				{"race-backend", 4},
-				{"race-frontend", 3},
+				{"race-client", scaleCPUs(5)},
+				{"race-compute", scaleCPUs(12)},
+				{"race-drive", scaleCPUs(7)},
+				{"race-backend", scaleCPUs(4)},
+				{"race-frontend", scaleCPUs(3)},
 			}
 			
 			var wg sync.WaitGroup
@@ -189,17 +202,18 @@ var _ = Describe("Aggressive Race Condition Tests", Label("e2e", "parallel"), fu
 			for cycle := 0; cycle < 3; cycle++ {
 				podName := fmt.Sprintf("rapid-cycle-%d", cycle)
 				
-				// Create pod
+				// Create pod (createTestPod appends a node suffix, so use the
+				// actual created name for deletion below)
 				pod := createTestPod(podName, nil, resources)
-				_, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
+				createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
 				Expect(err).ToNot(HaveOccurred())
-				GinkgoWriter.Printf("Created rapid pod %s\n", podName)
-				
+				GinkgoWriter.Printf("Created rapid pod %s\n", createdPod.Name)
+
 				// Wait briefly for it to start
 				time.Sleep(2 * time.Second)
-				
+
 				// Immediately delete it
-				err = kubeClient.CoreV1().Pods(testNamespace).Delete(ctx, podName, metav1.DeleteOptions{
+				err = kubeClient.CoreV1().Pods(testNamespace).Delete(ctx, createdPod.Name, metav1.DeleteOptions{
 					GracePeriodSeconds: &[]int64{0}[0], // Immediate deletion
 				})
 				if err != nil {

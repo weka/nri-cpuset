@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/weka/nri-cpuset/pkg/numa"
 )
 
 // Helper function for minimum of two integers
@@ -720,33 +722,15 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 			}
 
 			By("Recording allocated CPUs from integer pods")
-			var allocatedCPUs []string
+			var allocatedCPUs []int
 			for _, pod := range integerPods {
 				Eventually(func() bool {
-					output, err := getPodCPUSet(pod.Name)
-					if err != nil {
+					cpus, err := podCPUList(pod.Name)
+					if err != nil || len(cpus) == 0 {
 						return false
 					}
-					if strings.Contains(output, "Cpus_allowed_list:") {
-						// Parse CPUs and add to allocated list
-						lines := strings.Split(output, "\n")
-						for _, line := range lines {
-							if strings.Contains(line, "Cpus_allowed_list:") {
-								parts := strings.Fields(line)
-								if len(parts) > 1 {
-									cpuList := parts[1]
-									if strings.Contains(cpuList, ",") {
-										allocatedCPUs = append(allocatedCPUs, strings.Split(cpuList, ",")...)
-									} else {
-										allocatedCPUs = append(allocatedCPUs, cpuList)
-									}
-								}
-								break
-							}
-						}
-						return true
-					}
-					return false
+					allocatedCPUs = append(allocatedCPUs, cpus...)
+					return true
 				}, timeout, interval).Should(BeTrue(), fmt.Sprintf("Integer pod %s should have CPU allocation", pod.Name))
 			}
 
@@ -754,7 +738,8 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 
 			By("Creating annotated pod that conflicts with integer CPUs (should trigger reallocation)")
 			// Request some CPUs that integer pods are using to trigger reallocation
-			conflictingCPUs := strings.Join(allocatedCPUs[:min(len(allocatedCPUs), 4)], ",") // Request up to 4 conflicting CPUs
+			conflictCPUList := allocatedCPUs[:min(len(allocatedCPUs), 4)] // Request up to 4 conflicting CPUs
+			conflictingCPUs := numa.FormatCPUList(conflictCPUList)
 
 			conflictPod := createTestPod("conflict-annotated", map[string]string{
 				"weka.io/cores-ids": conflictingCPUs,
@@ -768,17 +753,12 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 
 			By("Verifying annotated pod has the requested CPU assignment")
 			Eventually(func() bool {
-				output, err := getPodCPUSet(createdConflictPod.Name)
+				cpus, err := podCPUList(createdConflictPod.Name)
 				if err != nil {
 					return false
 				}
-				// Verify the pod got the CPUs it requested
-				for _, cpu := range strings.Split(conflictingCPUs, ",") {
-					if !strings.Contains(output, cpu) {
-						return false
-					}
-				}
-				return strings.Contains(output, "Cpus_allowed_list:")
+				// Verify the pod got exactly the CPUs it requested
+				return containsAllCPUs(cpus, conflictCPUList) && containsAllCPUs(conflictCPUList, cpus)
 			}, timeout, interval).Should(BeTrue(), "Annotated pod should get requested CPUs through reallocation")
 
 			By("Verifying integer pods remain running and unaffected")

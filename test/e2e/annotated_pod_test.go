@@ -218,8 +218,8 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 						memLine = line
 					}
 				}
-				// Integer pod should have CPU allocation but flexible memory access (multiple NUMA nodes)
-				return cpuLine != "" && memLine != "" && (strings.Contains(memLine, "0-1") || strings.Contains(memLine, "0,1"))
+				// Integer pod should have CPU allocation, and memory must cover all NUMA nodes on the host
+				return cpuLine != "" && memLine != "" && podHasUnrestrictedMems(createdInteger.Name)
 			}, timeout, interval).Should(BeTrue(), "Integer pod should have flexible NUMA memory access per PRD 3.3")
 
 			By("Verifying shared pod has unrestricted memory access")
@@ -297,9 +297,18 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 
 		It("should reject integer pods when CPUs are reserved by annotated pods", func() {
 			By("Creating an annotated pod that reserves most available CPUs")
-			// Reserve most CPUs to force conflict - use CPUs 0-59 on a 64-CPU node
+			// Reserve all but 4 CPUs on the target node, scaling with the
+			// node's actual capacity (works on 16-core docker nodes and
+			// 64-core hardware alike).
+			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			nodeAlloc := int(node.Status.Allocatable.Cpu().Value())
+			if nodeAlloc < 12 {
+				Skip(fmt.Sprintf("Node %s has too few CPUs (%d) for this conflict test (need >= 12)", currentTestNode, nodeAlloc))
+			}
+			reserveUpper := nodeAlloc - 5 // leaves 4 CPUs free
 			annotatedPod := createTestPod("conflict-annotated", map[string]string{
-				"weka.io/cores-ids": "0-59", // Reserve CPUs 0-59, leaving only 4 free
+				"weka.io/cores-ids": fmt.Sprintf("0-%d", reserveUpper),
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -338,8 +347,21 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 				if updatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, integerPod.Name, metav1.GetOptions{}); err == nil && updatedPod.Status.Phase == corev1.PodRunning {
 					// Get CPU assignment for integer pod
 					if integerCPUs, err := getPodCPUSet(integerPod.Name); err == nil && strings.Contains(integerCPUs, "Cpus_allowed_list:") {
-						// Integer pod should only get CPUs 60-63 (the 4 remaining CPUs not reserved by annotated pod)
-						return strings.Contains(integerCPUs, "60-63") || strings.Contains(integerCPUs, "60,61,62,63")
+						// If it does run, its CPUs must not overlap the annotated pod's reserved range 0..reserveUpper
+						cpuList, err := extractCPUList(integerCPUs)
+						if err != nil {
+							return false
+						}
+						cpus, err := parseCPUListForOverlapTest(cpuList)
+						if err != nil || len(cpus) == 0 {
+							return false
+						}
+						for _, c := range cpus {
+							if c <= reserveUpper {
+								return false
+							}
+						}
+						return true
 					}
 				}
 
@@ -509,12 +531,12 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 
 				// Either it gets scheduled with different CPUs or fails appropriately
 				if pod.Status.Phase == corev1.PodRunning {
-					cpuOutput, err := getPodCPUSet(integerPod.Name)
-					if err != nil {
+					cpus, err := podCPUList(integerPod.Name)
+					if err != nil || len(cpus) == 0 {
 						return false
 					}
-					// Should not contain CPUs 0 or 1
-					return !strings.Contains(cpuOutput, "0") && !strings.Contains(cpuOutput, "1")
+					// Must not overlap the annotated pods' CPUs 0 and 1
+					return disjointCPUs(cpus, []int{0, 1})
 				}
 
 				// Or it should fail due to insufficient resources

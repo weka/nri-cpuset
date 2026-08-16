@@ -260,14 +260,12 @@ var _ = Describe("Live Container Updates", Label("e2e", "parallel"), func() {
 			waitForPodRunning(createdShared2.Name)
 
 			By("Recording initial shared pool assignments")
-			var initialShared1CPU, initialShared2CPU string
 			Eventually(func() bool {
 				cpu1, err1 := getPodCPUSet(createdShared1.Name)
 				cpu2, err2 := getPodCPUSet(createdShared2.Name)
 				if err1 != nil || err2 != nil {
 					return false
 				}
-				initialShared1CPU, initialShared2CPU = cpu1, cpu2
 				return len(cpu1) > 0 && len(cpu2) > 0
 			}, timeout, interval).Should(BeTrue(), "Initial shared CPU assignments should be recorded")
 
@@ -290,20 +288,23 @@ var _ = Describe("Live Container Updates", Label("e2e", "parallel"), func() {
 			By("Waiting for integer pod to be running")
 			waitForPodRunning(createdInteger.Name)
 
-			By("Verifying shared pods get live CPU updates")
+			By("Getting the integer pod's exclusive CPUs")
+			var integerCPUs []int
 			Eventually(func() bool {
-				cpu1, err1 := getPodCPUSet(createdShared1.Name)
-				cpu2, err2 := getPodCPUSet(createdShared2.Name)
-				integerCPU, err3 := getPodCPUSet(createdInteger.Name)
+				var err error
+				integerCPUs, err = podCPUList(createdInteger.Name)
+				return err == nil && len(integerCPUs) > 0
+			}, timeout, interval).Should(BeTrue(), "Integer pod should have exclusive CPUs")
 
-				if err1 != nil || err2 != nil || err3 != nil {
+			By("Verifying shared pods get live CPU updates excluding the exclusive CPUs")
+			Eventually(func() bool {
+				cpu1, err1 := podCPUList(createdShared1.Name)
+				cpu2, err2 := podCPUList(createdShared2.Name)
+				if err1 != nil || err2 != nil || len(cpu1) == 0 || len(cpu2) == 0 {
 					return false
 				}
-
-				// Shared pods should have updated assignments
-				// Integer pod should have its exclusive CPUs
-				return cpu1 != initialShared1CPU && cpu2 != initialShared2CPU && len(integerCPU) > 0
-			}, timeout, interval).Should(BeTrue(), "Shared containers should receive live CPU updates")
+				return disjointCPUs(cpu1, integerCPUs) && disjointCPUs(cpu2, integerCPUs)
+			}, timeout, interval).Should(BeTrue(), "Shared containers must be squeezed off the integer pod's exclusive CPUs")
 
 			By("Terminating integer pod")
 			err = kubeClient.CoreV1().Pods(testNamespace).Delete(ctx, createdInteger.Name, metav1.DeleteOptions{})
@@ -311,15 +312,15 @@ var _ = Describe("Live Container Updates", Label("e2e", "parallel"), func() {
 
 			By("Verifying shared pods get updated again when pool expands")
 			Eventually(func() bool {
-				cpu1, err1 := getPodCPUSet(createdShared1.Name)
-				cpu2, err2 := getPodCPUSet(createdShared2.Name)
+				cpu1, err1 := podCPUList(createdShared1.Name)
+				cpu2, err2 := podCPUList(createdShared2.Name)
 
 				if err1 != nil || err2 != nil {
 					return false
 				}
 
-				// Shared pools should expand again after integer pod removal
-				return len(cpu1) > 0 && len(cpu2) > 0
+				// The freed exclusive CPUs must return to both shared pods
+				return containsAllCPUs(cpu1, integerCPUs) && containsAllCPUs(cpu2, integerCPUs)
 			}, timeout, interval).Should(BeTrue(), "Shared pool should expand after integer pod removal")
 		})
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -134,7 +135,117 @@ func (ta *TestArtifacts) CollectTestFailure(specReport ginkgo.SpecReport) {
 	ta.collectPodStates(failureDir)
 	ta.collectPluginLogs(failureDir)
 	ta.collectClusterSnapshot(failureDir)
+	ta.collectStuckPodsAndDumps(failureDir)
 	ta.updateFailureIndex(testName, timestamp, specReport)
+}
+
+// collectStuckPodsAndDumps detects pods wedged in Terminating or
+// ContainerCreating — the signature of a frozen containerd NRI dispatch (an
+// NRI plugin bug can deadlock ALL container lifecycle operations on a node).
+// When stuck pods are found, it SIGQUITs the plugin pod on each affected node
+// to capture a full goroutine dump in its logs. Note this restarts the plugin,
+// which also tears down the NRI connection and un-wedges the node — that is
+// the intended recovery, and the dump is preserved via the previous
+// container's logs.
+func (ta *TestArtifacts) collectStuckPodsAndDumps(failureDir string) {
+	if ta.kubeClient == nil {
+		return
+	}
+	ctx := context.Background()
+	const stuckThreshold = 60 * time.Second
+
+	pods, err := ta.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+
+	var report strings.Builder
+	report.WriteString("# Stuck Pod Analysis (frozen NRI dispatch detector)\n\n")
+	stuckNodes := map[string]bool{}
+	now := time.Now()
+
+	for _, pod := range pods.Items {
+		var reason string
+		if pod.DeletionTimestamp != nil && now.Sub(pod.DeletionTimestamp.Time) > stuckThreshold {
+			reason = fmt.Sprintf("Terminating for %s", now.Sub(pod.DeletionTimestamp.Time).Round(time.Second))
+		} else if pod.Status.Phase == corev1.PodPending && now.Sub(pod.CreationTimestamp.Time) > stuckThreshold {
+			for _, cs := range pod.Status.ContainerStatuses {
+				if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ContainerCreating" {
+					reason = fmt.Sprintf("ContainerCreating for %s", now.Sub(pod.CreationTimestamp.Time).Round(time.Second))
+					break
+				}
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		report.WriteString(fmt.Sprintf("- **%s/%s** on node %s: %s\n", pod.Namespace, pod.Name, pod.Spec.NodeName, reason))
+		if pod.Spec.NodeName != "" {
+			stuckNodes[pod.Spec.NodeName] = true
+		}
+	}
+
+	if len(stuckNodes) == 0 {
+		report.WriteString("No pods stuck in Terminating/ContainerCreating beyond threshold.\n")
+		_ = os.WriteFile(filepath.Join(failureDir, "stuck-pods.md"), []byte(report.String()), 0o644)
+		return
+	}
+
+	report.WriteString("\n## Plugin goroutine dumps from affected nodes\n\n")
+	report.WriteString("SIGQUIT sent to the plugin on each affected node: the Go runtime dumps all goroutine stacks and exits, which also tears down the NRI connection and un-wedges frozen containerd dispatch. Dumps below come from the terminated container's logs.\n\n")
+
+	pluginPods, err := ta.kubeClient.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{
+		LabelSelector: "app=weka-nri-cpuset",
+	})
+	if err == nil {
+		for _, pod := range pluginPods.Items {
+			if !stuckNodes[pod.Spec.NodeName] {
+				continue
+			}
+			report.WriteString(fmt.Sprintf("### Node %s (plugin pod %s)\n\n", pod.Spec.NodeName, pod.Name))
+			if err := execInPluginPod(pod.Name, []string{"kill", "-QUIT", "1"}); err != nil {
+				report.WriteString(fmt.Sprintf("Failed to send SIGQUIT: %v\n\n", err))
+				continue
+			}
+			time.Sleep(3 * time.Second)
+			dump, err := ta.kubeClient.CoreV1().Pods("kube-system").
+				GetLogs(pod.Name, &corev1.PodLogOptions{Previous: true, TailLines: int64Ptr(4000)}).DoRaw(ctx)
+			if err != nil {
+				// Container may not have restarted yet; fall back to current stream
+				dump, err = ta.kubeClient.CoreV1().Pods("kube-system").
+					GetLogs(pod.Name, &corev1.PodLogOptions{TailLines: int64Ptr(4000)}).DoRaw(ctx)
+			}
+			if err != nil {
+				report.WriteString(fmt.Sprintf("Failed to fetch goroutine dump logs: %v\n\n", err))
+				continue
+			}
+			report.WriteString("```\n")
+			report.Write(dump)
+			report.WriteString("\n```\n\n")
+		}
+	}
+
+	_ = os.WriteFile(filepath.Join(failureDir, "stuck-pods.md"), []byte(report.String()), 0o644)
+	fmt.Printf("STUCK POD DETECTOR: found stuck pods on nodes %v — goroutine dumps in %s/stuck-pods.md\n",
+		keys(stuckNodes), failureDir)
+}
+
+// execInPluginPod runs a command inside a plugin pod in kube-system.
+func execInPluginPod(podName string, command []string) error {
+	kubeconfigPath := os.Getenv("KUBECONFIG")
+	if kubeconfigPath == "" {
+		kubeconfigPath = os.ExpandEnv("$HOME/.kube/config")
+	}
+	cmdArgs := append([]string{"--kubeconfig", kubeconfigPath, "exec", "-n", "kube-system", podName, "--"}, command...)
+	return exec.Command("kubectl", cmdArgs...).Run()
+}
+
+func keys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 // writeFailureSummary creates a comprehensive failure report

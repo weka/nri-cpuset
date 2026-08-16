@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -90,13 +92,11 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 			waitForPodRunning(createdSharedPod.Name)
 
 			By("Getting initial shared pool")
-			var initialCPUs string
 			Eventually(func() string {
 				output, err := getPodCPUSet(createdSharedPod.Name)
 				if err != nil {
 					return ""
 				}
-				initialCPUs = output
 				return output
 			}, timeout, interval).Should(ContainSubstring("Cpus_allowed_list:"))
 
@@ -119,18 +119,47 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 			By("Waiting for integer pod to be running")
 			waitForPodRunning(createdIntegerPod.Name)
 
-			By("Verifying shared pool is updated")
+			By("Getting the integer pod's exclusive CPUs")
+			var integerCPUs []int
+			Eventually(func() bool {
+				output, err := getPodCPUSet(createdIntegerPod.Name)
+				if err != nil {
+					return false
+				}
+				cpuList, err := extractCPUList(output)
+				if err != nil {
+					return false
+				}
+				integerCPUs, err = parseCPUListForOverlapTest(cpuList)
+				return err == nil && len(integerCPUs) > 0
+			}, timeout, interval).Should(BeTrue(), "Integer pod should have exclusive CPUs")
+
+			By("Verifying the running shared pod is squeezed off the integer pod's CPUs")
 			Eventually(func() bool {
 				output, err := getPodCPUSet(createdSharedPod.Name)
 				if err != nil {
 					return false
 				}
-
-				// In a real implementation, you would parse CPU lists and compare
-				// For now, assume change indicates pool update
-				return output != initialCPUs
+				cpuList, err := extractCPUList(output)
+				if err != nil {
+					return false
+				}
+				sharedCPUs, err := parseCPUListForOverlapTest(cpuList)
+				if err != nil || len(sharedCPUs) == 0 {
+					return false
+				}
+				sharedSet := make(map[int]bool, len(sharedCPUs))
+				for _, cpu := range sharedCPUs {
+					sharedSet[cpu] = true
+				}
+				for _, cpu := range integerCPUs {
+					if sharedSet[cpu] {
+						return false
+					}
+				}
+				return true
 			}, timeout, interval).Should(BeTrue(),
-				"Shared pod CPU pool should be updated after integer pod allocation")
+				"Shared pod cpuset must exclude the integer pod's exclusive CPUs after live update")
 		})
 
 		It("should handle pods with fractional CPU requests as shared", func() {
@@ -211,13 +240,16 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 
 		It("should reject shared pods when shared pool is empty", func() {
 			By("Creating annotated pods to consume all CPUs")
-			// This test assumes we can annotate all available CPUs
-			// In a real test, you would query the system to find all CPUs
+			// Annotate every CPU the node actually has so the shared pool is
+			// genuinely empty regardless of node size
+			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			nodeCapacity := node.Status.Capacity.Cpu().Value()
 			pod := createTestPod("cpu-exhausting-annotated", map[string]string{
-				"weka.io/cores-ids": "0-7", // Assuming 8 CPU system
+				"weka.io/cores-ids": fmt.Sprintf("0-%d", nodeCapacity-1),
 			}, nil)
 
-			_, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
+			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 
 			By("Attempting to create a shared pod")

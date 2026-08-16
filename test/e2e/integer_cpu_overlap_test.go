@@ -203,14 +203,26 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 
 		It("should detect CPU overlap in multi-container scenario similar to numa-1 cluster", func() {
 			By("Creating client container (similar to numa-test-client)")
+			// Scale the historical numa-1 (64-CPU) sizing to this node's
+			// capacity so all three pods can schedule on small nodes too
+			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			nodeAlloc := int(node.Status.Allocatable.Cpu().Value())
+			scaleCPUs := func(n int) string {
+				v := n * nodeAlloc / 64
+				if v < 1 {
+					v = 1
+				}
+				return fmt.Sprintf("%d", v)
+			}
 			clientResources := &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("5"), // Similar to client pods
-					corev1.ResourceMemory: resource.MustParse("4Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(5)), // Similar to client pods
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("5"),
-					corev1.ResourceMemory: resource.MustParse("4Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(5)),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 			}
 
@@ -221,12 +233,12 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 			By("Creating compute container (similar to numa-test-compute)")
 			computeResources := &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("12"), // Similar to compute pods
-					corev1.ResourceMemory: resource.MustParse("8Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(12)), // Similar to compute pods
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("12"),
-					corev1.ResourceMemory: resource.MustParse("8Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(12)),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 			}
 
@@ -237,12 +249,12 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 			By("Creating drive container (similar to numa-test-drive)")
 			driveResources := &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("7"), // Similar to drive pods
-					corev1.ResourceMemory: resource.MustParse("6Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(7)), // Similar to drive pods
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("7"),
-					corev1.ResourceMemory: resource.MustParse("6Gi"),
+					corev1.ResourceCPU:    resource.MustParse(scaleCPUs(7)),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
 				},
 			}
 

@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"fmt"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -114,27 +115,35 @@ var _ = Describe("Integer Pod Tests", Label("e2e", "parallel"), func() {
 
 		It("should reject integer pods when insufficient CPUs", func() {
 			By("Creating pods to exhaust available exclusive CPUs")
-			// This test assumes a system with limited CPUs
-			// Create multiple integer pods until one should fail
-
-			resources := &corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("4"), // Request many CPUs
-					corev1.ResourceMemory: resource.MustParse("1Gi"),
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("4"),
-					corev1.ResourceMemory: resource.MustParse("1Gi"),
-				},
+			// Size the pods from the node's actual capacity so the second pod
+			// genuinely cannot fit, regardless of node size
+			node, err := kubeClient.CoreV1().Nodes().Get(ctx, currentTestNode, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			nodeAlloc := node.Status.Allocatable.Cpu().Value()
+			if nodeAlloc < 12 {
+				Skip(fmt.Sprintf("Node %s has too few CPUs (%d) for exhaustion test (need >= 12)", currentTestNode, nodeAlloc))
 			}
 
-			// Create first pod that should succeed
-			pod1 := createTestPod("exhaust-cpu-1", nil, resources)
-			_, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod1, metav1.CreateOptions{})
+			makeResources := func(cpus int64) *corev1.ResourceRequirements {
+				return &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    *resource.NewQuantity(cpus, resource.DecimalSI),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    *resource.NewQuantity(cpus, resource.DecimalSI),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+				}
+			}
+
+			// First pod takes all but 4 allocatable CPUs and should succeed
+			pod1 := createTestPod("exhaust-cpu-1", nil, makeResources(nodeAlloc-4))
+			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod1, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 
-			// Create second pod that should fail due to insufficient CPUs
-			pod2 := createTestPod("exhaust-cpu-2", nil, resources)
+			// Second pod needs 8 CPUs with only ~4 left, so it must fail
+			pod2 := createTestPod("exhaust-cpu-2", nil, makeResources(8))
 			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod2, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 
@@ -330,8 +339,8 @@ var _ = Describe("Integer Pod Edge Cases", Label("e2e", "parallel"), func() {
 						memLine = line
 					}
 				}
-				// CPU should be restricted, but memory should allow access to multiple NUMA nodes
-				return cpuLine != "" && memLine != "" && (strings.Contains(memLine, "0-1") || strings.Contains(memLine, "0,1"))
+				// CPU should be restricted, but memory must cover all NUMA nodes on the host
+				return cpuLine != "" && memLine != "" && podHasUnrestrictedMems(createdPod.Name)
 			}, timeout, interval).Should(BeTrue(), "Integer pod should have flexible NUMA memory access per PRD 3.3")
 		})
 
@@ -372,8 +381,8 @@ var _ = Describe("Integer Pod Edge Cases", Label("e2e", "parallel"), func() {
 						memLine = line
 					}
 				}
-				// CPU should be allocated (exclusive) but memory should be flexible (access to multiple NUMA nodes)
-				return cpuLine != "" && memLine != "" && (strings.Contains(memLine, "0-1") || strings.Contains(memLine, "0,1"))
+				// CPU should be allocated (exclusive) but memory must cover all NUMA nodes on the host
+				return cpuLine != "" && memLine != "" && podHasUnrestrictedMems(createdPod.Name)
 			}, timeout, interval).Should(BeTrue(), "Integer pod should maintain flexible NUMA memory access to support live reallocation")
 		})
 	})
@@ -425,8 +434,8 @@ var _ = Describe("Integer Pod NUMA Memory Placement", Label("e2e", "parallel"), 
 					}
 				}
 
-				// CPU should be allocated (exclusive) but memory should be flexible (access to multiple NUMA nodes)
-				return cpuLine != "" && memLine != "" && (strings.Contains(memLine, "0-1") || strings.Contains(memLine, "0,1"))
+				// CPU should be allocated (exclusive) but memory must cover all NUMA nodes on the host
+				return cpuLine != "" && memLine != "" && podHasUnrestrictedMems(createdPod.Name)
 			}, timeout, interval).Should(BeTrue(), "Integer pods should have flexible NUMA memory access")
 		})
 
