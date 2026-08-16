@@ -32,6 +32,11 @@ pluginIndex: "99"
 # container creation. 0 disables the floor.
 minSharedCPUs: 1
 
+# Node-level forbidden CPUs (e.g. "0-3"): never allocated exclusively and
+# excluded from every shared pool. Per-pod weka.io/forbid-core-ids adds to
+# this; annotated cores-ids still override.
+forbidCoreIds: ""
+
 # Reject annotated pods whose CPU limits do not match their cores-ids count.
 # Off by default (warn only): the kube-scheduler cannot account for annotated
 # reservations unless limits match, so enabling this prevents node
@@ -44,6 +49,8 @@ hostPaths:
   nriSocket: /var/run/nri
   sysfs: /sys
   proc: /proc
+  # Read-only; used to refuse startup when kubelet's static CPU manager is on
+  kubeletState: /var/lib/kubelet
 
 # The plugin sits in the container-creation path: an evicted or CPU-throttled
 # plugin stalls container lifecycle on the node. Hence node-critical priority

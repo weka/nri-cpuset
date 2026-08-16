@@ -347,6 +347,43 @@ var _ = Describe("Container lifecycle state handling", func() {
 		})
 	})
 
+	Describe("opt-in behavior flags", func() {
+		It("aligns annotated CFS quota with the cores-ids count when enabled", func() {
+			manager.SetAlignAnnotatedQuota(true)
+			annotPod := &api.PodSandbox{
+				Id: "pod-a", Uid: "a", Name: "pod-a", Namespace: "test",
+				Annotations: map[string]string{WekaAnnotation: "0,2"},
+			}
+			annotCtr := &api.Container{
+				Id: "ctr-a", PodSandboxId: "pod-a",
+				Linux: &api.LinuxContainer{Resources: &api.LinuxResources{
+					Cpu: &api.LinuxCPU{Period: &api.OptionalUInt64{Value: 100000}},
+				}},
+			}
+			adjustment, _, err := manager.AllocateAnnotated(annotPod, annotCtr, alloc)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(adjustment.Linux.Resources.Cpu.Quota).ToNot(BeNil())
+			Expect(adjustment.Linux.Resources.Cpu.Quota.GetValue()).To(Equal(int64(200000)),
+				"2 pinned CPUs x 100000 period")
+		})
+
+		It("binds integer memory to the NUMA node when enabled and single-node", func() {
+			manager.SetBindIntegerNUMA(true)
+			intPod, intCtr := makeIntegerPodAndContainer("pod-i", "ctr-i", 2)
+			adjustment, _, err := manager.AllocateInteger(intPod, intCtr, alloc, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(adjustment.Linux.Resources.Cpu.Mems).To(Equal("0"),
+				"mock topology is single-node, so memory must be bound to node 0")
+		})
+
+		It("leaves integer memory unrestricted by default", func() {
+			intPod, intCtr := makeIntegerPodAndContainer("pod-i", "ctr-i", 2)
+			adjustment, _, err := manager.AllocateInteger(intPod, intCtr, alloc, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(adjustment.Linux.Resources.Cpu.Mems).To(BeEmpty())
+		})
+	})
+
 	Describe("two-phase allocation commit", func() {
 		It("releases an unconfirmed reservation after the confirmation window", func() {
 			manager.pendingConfirmTimeout = 50 * time.Millisecond

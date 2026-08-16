@@ -17,6 +17,23 @@ const (
 type CPUAllocator struct {
 	numa       *numa.Manager
 	onlineCPUs []int
+
+	// Node-level forbidden CPUs (--forbid-core-ids): never handed out as
+	// exclusive allocations. Annotated pods still override — an explicit
+	// cores-ids annotation is the stronger, deliberate statement.
+	nodeForbidden []int
+}
+
+// SetNodeForbiddenCPUs configures node-level forbidden CPUs. Applied to every
+// exclusive (integer/reallocation) allocation centrally; shared containers get
+// them merged with their per-pod forbidden set by the caller.
+func (a *CPUAllocator) SetNodeForbiddenCPUs(cpus []int) {
+	a.nodeForbidden = append([]int(nil), cpus...)
+}
+
+// NodeForbiddenCPUs returns the configured node-level forbidden CPUs.
+func (a *CPUAllocator) NodeForbiddenCPUs() []int {
+	return append([]int(nil), a.nodeForbidden...)
 }
 
 type AllocationResult struct {
@@ -57,6 +74,13 @@ func (a *CPUAllocator) GetMemNodesForCPUs(cpus []int) []int {
 func (a *CPUAllocator) AllocateExclusiveCPUsWithSiblings(count int, reserved []int) ([]int, error) {
 	if count <= 0 {
 		return nil, fmt.Errorf("invalid CPU count: %d", count)
+	}
+
+	// Node-level forbidden CPUs (--forbid-core-ids) are excluded from every
+	// exclusive allocation; this is the single choke point all integer and
+	// reallocation paths funnel through.
+	if len(a.nodeForbidden) > 0 {
+		reserved = append(append([]int(nil), reserved...), a.nodeForbidden...)
 	}
 
 	reservedSet := make(map[int]struct{})

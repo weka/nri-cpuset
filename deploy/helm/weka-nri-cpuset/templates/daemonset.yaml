@@ -45,6 +45,9 @@ spec:
             - "--log-level={{ .Values.logLevel }}"
             - "--plugin-index={{ .Values.pluginIndex }}"
             - "--min-shared-cpus={{ .Values.minSharedCPUs }}"
+            {{- if .Values.forbidCoreIds }}
+            - "--forbid-core-ids={{ .Values.forbidCoreIds }}"
+            {{- end }}
             {{- if .Values.strictAnnotatedResources }}
             - "--strict-annotated-resources"
             {{- end }}
@@ -62,13 +65,16 @@ spec:
             - name: proc
               mountPath: /proc
               readOnly: true
+            - name: kubelet-state
+              mountPath: /var/lib/kubelet
+              readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           livenessProbe:
             exec:
               command:
               - /usr/local/bin/weka-cpuset
-              - --version
+              - healthy
             initialDelaySeconds: 30
             periodSeconds: 60
           readinessProbe:
@@ -91,6 +97,10 @@ spec:
           hostPath:
             path: {{ .Values.hostPaths.proc }}
             type: Directory
+        - name: kubelet-state
+          hostPath:
+            path: {{ .Values.hostPaths.kubeletState }}
+            type: DirectoryOrCreate
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

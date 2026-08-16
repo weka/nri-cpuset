@@ -79,6 +79,10 @@ type Manager struct {
 	// instead of silently strangling shared/system workloads. 0 disables.
 	minSharedCPUs int
 
+	// Opt-in behavior flags (see the corresponding CLI flags for semantics)
+	alignAnnotatedQuota bool // set CFS quota to match cores-ids count
+	bindIntegerNUMA     bool // bind cpuset.mems when an integer allocation is single-NUMA
+
 	// annotRef[cpu] -> refcount (annotated sharing)
 	annotRef map[int]int
 
@@ -180,6 +184,16 @@ func (m *Manager) expirePendingLocked() {
 	}
 }
 
+// TouchHeartbeat acquires and releases the global allocation lock, proving
+// the allocation path is currently responsive. The liveness heartbeat calls
+// this before refreshing its file, so a plugin wedged on the lock stops
+// heartbeating and fails its probe.
+func (m *Manager) TouchHeartbeat() {
+	m.allocationMu.Lock()
+	//nolint:staticcheck // empty critical section is the point
+	m.allocationMu.Unlock()
+}
+
 // MarkUnsynchronized gates allocations until the next Synchronize completes.
 // Called by the reconnect loop before re-registering with the runtime, so a
 // fresh authoritative Synchronize rebuilds state before any allocation runs.
@@ -187,6 +201,24 @@ func (m *Manager) MarkUnsynchronized() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.synchronized = false
+}
+
+// SetAlignAnnotatedQuota makes annotated adjustments raise the container's
+// CFS quota to cores-ids count x period, so a pod pinned to N CPUs can
+// actually use N CPUs (the PRD promises unrestricted access to the listed
+// CPUs; a lower limit throttles the pod while still reserving all N).
+// Must be called before the plugin starts serving (flags are read lock-free
+// on hot paths, some of which already hold the state lock).
+func (m *Manager) SetAlignAnnotatedQuota(v bool) {
+	m.alignAnnotatedQuota = v
+}
+
+// SetBindIntegerNUMA makes integer allocations bind cpuset.mems to their NUMA
+// node when the allocation is single-node. New page allocations then stay
+// NUMA-local; already-faulted pages are not migrated on later reallocation.
+// Must be called before the plugin starts serving (see SetAlignAnnotatedQuota).
+func (m *Manager) SetBindIntegerNUMA(v bool) {
+	m.bindIntegerNUMA = v
 }
 
 // SetMinSharedCPUs configures the minimum shared-pool floor (0 disables).
@@ -376,6 +408,9 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 		// SUCCESS: No conflicts, record atomically and return
 		wlog.Debugf("No conflicts for annotated container %s, recording atomically", safeShortID(container.Id))
 		adjustment := m.createAnnotatedAdjustment(result)
+		if quota := m.annotatedQuota(container, len(result.CPUs)); quota != nil {
+			adjustment.Linux.Resources.Cpu.Quota = quota
+		}
 
 		// Record state atomically
 		m.mu.Lock()
@@ -424,7 +459,7 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 	}
 
 	// STEP 5: Calculate reallocation plan atomically
-	reallocationPlan, adjustment, err := m.calculateReallocationPlan(requestedCPUs, alloc)
+	reallocationPlan, adjustment, err := m.calculateReallocationPlan(requestedCPUs, container, alloc)
 	if err != nil {
 		wlog.Debugf("Reallocation planning failed: %v", err)
 		return nil, nil, fmt.Errorf("cannot reallocate conflicting containers: %w", err)
@@ -475,6 +510,21 @@ func (m *Manager) updateReservedSetForPlan(reserved []int, oldCPUs []int, newCPU
 }
 
 // createAnnotatedAdjustment creates a container adjustment for an annotated container
+// annotatedQuotaLocked returns the aligned CFS quota for an annotated
+// container (cores-ids count x its period), or nil when alignment is off.
+func (m *Manager) annotatedQuota(container *api.Container, cpuCount int) *api.OptionalInt64 {
+	if !m.alignAnnotatedQuota {
+		return nil
+	}
+	period := uint64(100000)
+	if container != nil && container.Linux != nil && container.Linux.Resources != nil &&
+		container.Linux.Resources.Cpu != nil && container.Linux.Resources.Cpu.Period != nil &&
+		container.Linux.Resources.Cpu.Period.GetValue() > 0 {
+		period = container.Linux.Resources.Cpu.Period.GetValue()
+	}
+	return &api.OptionalInt64{Value: int64(cpuCount) * int64(period)}
+}
+
 func (m *Manager) createAnnotatedAdjustment(result *allocator.AllocationResult) *api.ContainerAdjustment {
 	// Use comma-separated format instead of range format for annotated containers
 	// This might fix NRI/containerd compatibility issues
@@ -1239,6 +1289,9 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 			},
 		},
 	}
+	if mems := m.integerMems(alloc, cpus); mems != "" {
+		adjustment.Linux.Resources.Cpu.Mems = mems
+	}
 
 	wlog.Debugf("Successfully allocated integer container %s with CPUs %v", safeShortID(container.Id), cpus)
 	wlog.Debugf("TRUE STATELESS - allocation recorded by NRI, will be discovered in next query")
@@ -1293,7 +1346,7 @@ func (m *Manager) recordAnnotatedContainerUnsafe(container *api.Container, pod *
 }
 
 // calculateReallocationPlan calculates what integer containers need to be moved
-func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator) ([]ReallocationPlan, *api.ContainerAdjustment, error) {
+func (m *Manager) calculateReallocationPlan(requestedCPUs []int, annotatedContainer *api.Container, alloc Allocator) ([]ReallocationPlan, *api.ContainerAdjustment, error) {
 	// Find conflicting integer containers from in-memory state (already synchronized)
 	m.mu.RLock()
 	// Net pool cost of this annotation: CPUs not already annotated. CPUs taken
@@ -1376,6 +1429,9 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 	if memNodes := alloc.GetMemNodesForCPUs(requestedCPUs); len(memNodes) > 0 {
 		adjustment.Linux.Resources.Cpu.Mems = numa.FormatCPUList(memNodes)
 	}
+	if quota := m.annotatedQuota(annotatedContainer, len(requestedCPUs)); quota != nil {
+		adjustment.Linux.Resources.Cpu.Quota = quota
+	}
 
 	return plans, adjustment, nil
 }
@@ -1433,6 +1489,20 @@ func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annota
 
 // StatelessUpdateContainer handles UpdateContainer calls with global locking
 // This prevents race conditions with unsolicited UpdateContainer calls
+// integerMems returns the cpuset.mems value for an integer allocation when
+// --bind-integer-numa is on and the CPUs sit on a single NUMA node; empty
+// string otherwise (no binding).
+// Lock-free flag read; safe to call with or without m.mu held.
+func (m *Manager) integerMems(alloc Allocator, cpus []int) string {
+	if !m.bindIntegerNUMA {
+		return ""
+	}
+	if memNodes := alloc.GetMemNodesForCPUs(cpus); len(memNodes) == 1 {
+		return numa.FormatCPUList(memNodes)
+	}
+	return ""
+}
+
 // ResizeContainer handles an in-place pod resize (InPlacePodVerticalScaling)
 // for a managed container. The kubelet adjusts CFS quota itself; our job is
 // to keep the cpuset consistent with the container's NEW resources:
@@ -1475,7 +1545,7 @@ func (m *Manager) ResizeContainer(pod *api.PodSandbox, container *api.Container,
 	}
 
 	selfUpdate := func(cpus []int, mode string) *api.ContainerUpdate {
-		return &api.ContainerUpdate{
+		u := &api.ContainerUpdate{
 			ContainerId: container.Id,
 			Linux: &api.LinuxContainerUpdate{
 				Resources: &api.LinuxResources{
@@ -1485,6 +1555,12 @@ func (m *Manager) ResizeContainer(pod *api.PodSandbox, container *api.Container,
 				},
 			},
 		}
+		if mode == ModeInteger {
+			if mems := m.integerMems(alloc, cpus); mems != "" {
+				u.Linux.Resources.Cpu.Mems = mems
+			}
+		}
+		return u
 	}
 
 	releaseIntegerCPUsLocked := func() {

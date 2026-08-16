@@ -48,6 +48,9 @@ spec:
         - name: proc
           mountPath: /proc
           readOnly: true
+        - name: kubelet-state
+          mountPath: /var/lib/kubelet
+          readOnly: true
         resources:
           requests:
             memory: "64Mi"
@@ -59,7 +62,7 @@ spec:
           exec:
             command:
             - /usr/local/bin/weka-cpuset
-            - --version
+            - healthy
           initialDelaySeconds: 30
           periodSeconds: 60
         readinessProbe:
@@ -82,6 +85,10 @@ spec:
         hostPath:
           path: /proc
           type: Directory
+      - name: kubelet-state
+        hostPath:
+          path: /var/lib/kubelet
+          type: DirectoryOrCreate
       tolerations:
       - operator: Exists
         effect: NoSchedule

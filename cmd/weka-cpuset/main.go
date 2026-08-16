@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/weka/nri-cpuset/pkg/allocator"
 	containerPkg "github.com/weka/nri-cpuset/pkg/container"
+	"github.com/weka/nri-cpuset/pkg/events"
 	"github.com/weka/nri-cpuset/pkg/numa"
 	"github.com/weka/nri-cpuset/pkg/state"
 	"github.com/weka/nri-cpuset/pkg/wlog"
@@ -43,6 +45,7 @@ type plugin struct {
 	state     *state.Manager
 	allocator *allocator.CPUAllocator
 	numa      *numa.Manager
+	events    *events.Sink // nil when no API access; emission is best-effort
 
 	// Background update system
 	updateQueue  chan updateRequest
@@ -58,12 +61,17 @@ type updateRequest struct {
 }
 
 var (
-	pluginSocket    string
-	logLevel        string
-	dryRun          bool
-	pluginIdx       string
-	minSharedCPUs   int
-	strictAnnotated bool
+	pluginSocket     string
+	logLevel         string
+	dryRun           bool
+	pluginIdx        string
+	minSharedCPUs    int
+	strictAnnotated  bool
+	nodeForbidCPUs   string
+	kubeletStateFile string
+	heartbeatFile    string
+	alignAnnotQuota  bool
+	bindIntegerNUMA  bool
 )
 
 func main() {
@@ -80,6 +88,31 @@ func main() {
 	rootCmd.Flags().StringVar(&pluginIdx, "plugin-index", "99", "Plugin index for NRI registration (default: 99)")
 	rootCmd.Flags().IntVar(&minSharedCPUs, "min-shared-cpus", 1, "Minimum CPUs that must remain in the shared pool; exclusive reservations that would go below this are rejected (0 disables)")
 	rootCmd.Flags().BoolVar(&strictAnnotated, "strict-annotated-resources", false, "Reject annotated pods whose CPU limits do not match their cores-ids count (default: warn only)")
+	rootCmd.Flags().StringVar(&nodeForbidCPUs, "forbid-core-ids", "", "Node-level forbidden CPUs (e.g. \"0-3,8\"): never allocated exclusively and excluded from every shared pool; per-pod weka.io/forbid-core-ids adds to this. Annotated cores-ids still override.")
+	rootCmd.Flags().StringVar(&kubeletStateFile, "kubelet-state-file", "/var/lib/kubelet/cpu_manager_state", "Path to kubelet's cpu_manager_state; the plugin refuses to start if it shows a non-'none' CPU manager policy (empty or missing file: check skipped)")
+	rootCmd.Flags().StringVar(&heartbeatFile, "heartbeat-file", "/tmp/weka-cpuset-heartbeat", "File whose mtime is refreshed only while the allocation path is responsive; 'weka-cpuset healthy' checks it (liveness probe)")
+	rootCmd.Flags().BoolVar(&alignAnnotQuota, "align-annotated-quota", false, "Raise annotated containers' CFS quota to cores-ids count x period so a pod pinned to N CPUs can use N CPUs (default off: pod-spec limits are respected as-is)")
+	rootCmd.Flags().BoolVar(&bindIntegerNUMA, "bind-integer-numa", false, "Bind integer containers' cpuset.mems to their NUMA node when the allocation is single-node (default off: memory stays unrestricted for reallocation flexibility; already-faulted pages are never migrated)")
+
+	// Liveness probe subcommand: exits non-zero when the heartbeat is stale,
+	// i.e. the allocation lock has been held for minutes (wedged plugin) —
+	// something `--version` style probes can never detect.
+	healthyCmd := &cobra.Command{
+		Use:   "healthy",
+		Short: "Exit 0 when the plugin's allocation path heartbeat is fresh",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			info, err := os.Stat(heartbeatFile)
+			if err != nil {
+				return fmt.Errorf("no heartbeat: %w", err)
+			}
+			if age := time.Since(info.ModTime()); age > 90*time.Second {
+				return fmt.Errorf("heartbeat stale for %s: allocation path is wedged", age.Round(time.Second))
+			}
+			return nil
+		},
+	}
+	healthyCmd.Flags().StringVar(&heartbeatFile, "heartbeat-file", "/tmp/weka-cpuset-heartbeat", "Heartbeat file to check")
+	rootCmd.AddCommand(healthyCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -87,8 +120,41 @@ func main() {
 	}
 }
 
+// checkCPUManagerPolicy refuses to run alongside kubelet's static CPU manager:
+// both write container cpusets and silently fight over them. Documentation
+// alone has proven insufficient; this converts the misconfiguration into a
+// loud startup failure. A missing/unreadable state file skips the check (the
+// path may simply not be mounted, or kubelet has not started yet).
+func checkCPUManagerPolicy(path string) error {
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		wlog.Infof("CPU manager state %s not readable (%v) - skipping policy check", path, err)
+		return nil
+	}
+	var state struct {
+		PolicyName string `json:"policyName"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		wlog.Warnf("Cannot parse %s: %v - skipping policy check", path, err)
+		return nil
+	}
+	if state.PolicyName != "" && state.PolicyName != "none" {
+		return fmt.Errorf("kubelet CPU manager policy is %q (from %s): the static CPU manager and this plugin both write container cpusets and will fight over them. Set cpu-manager-policy=none, delete %s, and restart the kubelet",
+			state.PolicyName, path, path)
+	}
+	wlog.Infof("Kubelet CPU manager policy check passed (%q)", state.PolicyName)
+	return nil
+}
+
 func runPlugin(cmd *cobra.Command, args []string) error {
 	wlog.SetLevel(logLevel)
+
+	if err := checkCPUManagerPolicy(kubeletStateFile); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -110,11 +176,21 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 	// Initialize state manager
 	stateManager := state.NewManager()
 	stateManager.SetMinSharedCPUs(minSharedCPUs)
+	stateManager.SetAlignAnnotatedQuota(alignAnnotQuota)
+	stateManager.SetBindIntegerNUMA(bindIntegerNUMA)
 
 	// Initialize CPU allocator
 	cpuAllocator, err := allocator.NewCPUAllocator(numaManager)
 	if err != nil {
 		return fmt.Errorf("failed to initialize CPU allocator: %w", err)
+	}
+	if nodeForbidCPUs != "" {
+		forbidden, err := numa.ParseCPUList(nodeForbidCPUs)
+		if err != nil {
+			return fmt.Errorf("invalid --forbid-core-ids %q: %w", nodeForbidCPUs, err)
+		}
+		cpuAllocator.SetNodeForbiddenCPUs(forbidden)
+		wlog.Infof("Node-level forbidden CPUs: %v", forbidden)
 	}
 
 	// Create plugin instance with background update system
@@ -128,6 +204,7 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 		updateCtx:    updateCtx,
 		updateCancel: updateCancel,
 	}
+	p.events = events.NewInClusterSink(ctx, os.Getenv("NODE_NAME"))
 
 	// Create NRI stub options with proper launch mode detection
 	var stubOptions []stub.Option
@@ -156,6 +233,28 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 
 	// Start background update processor
 	go p.processBackgroundUpdates()
+
+	// Liveness heartbeat: refresh the file only after proving the allocation
+	// path is responsive. `weka-cpuset healthy` (the liveness probe) fails
+	// once this goes stale — the wedged-lock failure a --version probe can
+	// never see.
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stateManager.TouchHeartbeat()
+				if f, err := os.Create(heartbeatFile); err == nil {
+					f.Close()
+				} else {
+					wlog.Warnf("Cannot refresh heartbeat file %s: %v", heartbeatFile, err)
+				}
+			}
+		}
+	}()
 
 	// Ensure cleanup on exit
 	defer func() {
@@ -382,13 +481,22 @@ func (p *plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 
 	// Note: We update cached containers after successful allocation, not here
 
+	emitOnFailure := func(adj *api.ContainerAdjustment, updates []*api.ContainerUpdate, err error) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
+		if err != nil {
+			// The pod is already bound to this node; a create failure here
+			// retries forever without rescheduling. Surface it on the pod.
+			p.events.AllocationFailure(pod, "CPUAllocationFailed", err)
+		}
+		return adj, updates, err
+	}
+
 	switch modeStr {
 	case "annotated":
-		return p.handleAnnotatedContainer(pod, container)
+		return emitOnFailure(p.handleAnnotatedContainer(pod, container))
 	case "integer":
-		return p.handleIntegerContainer(pod, container)
+		return emitOnFailure(p.handleIntegerContainer(pod, container))
 	case "shared":
-		return p.handleSharedContainer(pod, container)
+		return emitOnFailure(p.handleSharedContainer(pod, container))
 	default:
 		return nil, nil, fmt.Errorf("unknown container mode: %s", modeStr)
 	}
@@ -400,7 +508,7 @@ func (p *plugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, conta
 
 	// In-place pod resize (InPlacePodVerticalScaling): reconcile the cpuset
 	// with the container's NEW resources instead of re-asserting the old one
-	forbidden := containerPkg.GetForbiddenCPUs(pod)
+	forbidden := p.forbiddenFor(pod)
 	updates, err := p.state.ResizeContainer(pod, container, r, p.allocator, forbidden)
 	if err != nil {
 		wlog.Errorf("Resize of container %s failed: %v", safeShortID(container.Id), err)
@@ -449,6 +557,11 @@ func (p *plugin) StopContainer(ctx context.Context, pod *api.PodSandbox, contain
 func (p *plugin) PostCreateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
 	p.state.ConfirmContainer(container.Id)
 	return nil
+}
+
+// forbiddenFor merges a pod's own forbid-core-ids with the node-level set.
+func (p *plugin) forbiddenFor(pod *api.PodSandbox) []int {
+	return append(containerPkg.GetForbiddenCPUs(pod), p.allocator.NodeForbiddenCPUs()...)
 }
 
 func (p *plugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) error {
@@ -584,7 +697,7 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 	wlog.Debugf("Handling integer container %s with synchronized architecture", safeShortID(container.Id))
 
 	// Get forbidden CPUs from annotation (should never use these)
-	forbidden := containerPkg.GetForbiddenCPUs(pod)
+	forbidden := p.forbiddenFor(pod)
 
 	wlog.Debugf("Integer container %s - forbidden CPUs from annotation: %v",
 		safeShortID(container.Id), forbidden)
@@ -640,7 +753,7 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 
 func (p *plugin) handleSharedContainer(pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	// Get forbidden CPUs from annotation
-	forbidden := containerPkg.GetForbiddenCPUs(pod)
+	forbidden := p.forbiddenFor(pod)
 
 	// Allocate through the state manager so the container is recorded and
 	// receives shared pool updates when the reserved set changes later
