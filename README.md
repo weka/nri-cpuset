@@ -42,6 +42,19 @@ The Weka NRI CPUSet Component enables fine-grained CPU and NUMA memory managemen
 
 #### Method 1: DaemonSet via Helm (Recommended)
 
+**Prerequisite — disable the kubelet static CPU manager first.** The plugin
+and the static CPU manager both write container cpusets and will fight over
+them. Every node must run with `cpu-manager-policy=none` (the kubelet
+default) **before** the plugin is installed; if any node used the `static`
+policy, also delete `/var/lib/kubelet/cpu_manager_state` on it and restart
+the kubelet. On k3s use `hack/reconfigure-k3s.sh`, or set in
+`/etc/rancher/k3s/config.yaml`:
+
+```yaml
+kubelet-arg:
+  - "cpu-manager-policy=none"
+```
+
 Releases publish the image to `quay.io/weka.io/weka-nri-cpuset` and the Helm
 chart to `oci://quay.io/weka.io/helm/weka-nri-cpuset`, with the chart pinned
 to the exact image it was released with (chart version == appVersion == image

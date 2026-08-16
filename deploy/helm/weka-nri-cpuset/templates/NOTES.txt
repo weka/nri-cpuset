@@ -1,0 +1,25 @@
+weka-nri-cpuset {{ .Chart.AppVersion }} deployed as DaemonSet
+{{ include "weka-nri-cpuset.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+PREREQUISITES (verify on EVERY node):
+
+1. Kubelet static CPU manager must be DISABLED (cpu-manager-policy=none, the
+   kubelet default). The static policy writes container cpusets and fights
+   this plugin over them. If a node ever ran with the static policy, also
+   remove its state file and restart the kubelet:
+
+     rm -f /var/lib/kubelet/cpu_manager_state && systemctl restart kubelet
+
+   Check a node's setting:
+
+     kubectl get --raw /api/v1/nodes/<node>/proxy/configz | grep cpuManagerPolicy
+
+2. NRI must be enabled in containerd, with the socket at
+   {{ .Values.hostPaths.nriSocket }}/nri.sock. containerd 2.0+ (including
+   k3s v1.31+) enables NRI there by default; containerd 1.7.x needs it
+   enabled in config.toml.
+
+Verify the plugin is running and registered:
+
+  kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "weka-nri-cpuset.name" . }}
+  kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "weka-nri-cpuset.name" . }} --tail=20
