@@ -13,9 +13,9 @@ keywords:
 - cpuset
 - numa
 - kubernetes
-home: https://github.com/wekafs/weka-nri-cpuset
+home: https://github.com/weka/nri-cpuset
 sources:
-- https://github.com/wekafs/weka-nri-cpuset
+- https://github.com/weka/nri-cpuset
 maintainers:
 - name: Weka Team
   email: support@weka.io

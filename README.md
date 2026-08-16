@@ -3,7 +3,7 @@
 A Kubernetes NRI (Node Resource Interface) plugin that provides intelligent CPU and NUMA memory placement for containers with support for live reassignment and sibling core allocation.
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/wekafs/weka-nri-cpuset)](https://github.com/wekafs/weka-nri-cpuset/releases)
+[![Release](https://img.shields.io/github/v/release/weka/nri-cpuset)](https://github.com/weka/nri-cpuset/releases)
 
 
 ## Note
@@ -58,7 +58,7 @@ kubelet-arg:
 Releases publish the image to `quay.io/weka.io/weka-nri-cpuset` and the Helm
 chart to `oci://quay.io/weka.io/helm/weka-nri-cpuset`, with the chart pinned
 to the exact image it was released with (chart version == appVersion == image
-tag). Pick a version from the [releases page](https://github.com/wekafs/weka-nri-cpuset/releases):
+tag). Pick a version from the [releases page](https://github.com/weka/nri-cpuset/releases):
 
 ```bash
 helm upgrade --install weka-nri-cpuset oci://quay.io/weka.io/helm/weka-nri-cpuset \
@@ -69,8 +69,8 @@ helm upgrade --install weka-nri-cpuset oci://quay.io/weka.io/helm/weka-nri-cpuse
 Or with raw manifests (edit the image tag in the DaemonSet first):
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/rbac.yaml
-kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/daemonset.yaml
+kubectl apply -f https://raw.githubusercontent.com/weka/nri-cpuset/main/deploy/manifests/rbac.yaml
+kubectl apply -f https://raw.githubusercontent.com/weka/nri-cpuset/main/deploy/manifests/daemonset.yaml
 ```
 
 #### Method 2: Direct Host Installation
@@ -87,7 +87,7 @@ the `plugin_path` mechanism.
 
 ```bash
 # Download the latest release
-wget https://github.com/wekafs/weka-nri-cpuset/releases/download/v0.1.0/weka-cpuset-linux-amd64
+wget https://github.com/weka/nri-cpuset/releases/download/v0.1.0/weka-cpuset-linux-amd64
 
 # Install on each node
 sudo cp weka-cpuset-linux-amd64 /opt/nri/plugins/99-weka-cpuset
@@ -406,7 +406,7 @@ plugin problem may have wedged containerd's event dispatch:
 
 ```bash
 # Clone the repository
-git clone https://github.com/wekafs/weka-nri-cpuset.git
+git clone https://github.com/weka/nri-cpuset.git
 cd weka-nri-cpuset
 
 # The Taskfile is the dev/CI contract; `task verify` is what CI gates on
@@ -485,8 +485,8 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENS
 ## Support
 
 - 📖 **Documentation**: [docs/](docs/) directory contains detailed technical documentation
-- 🐛 **Issues**: Report bugs via [GitHub Issues](https://github.com/wekafs/weka-nri-cpuset/issues)
-- 💬 **Discussions**: Join conversations in [GitHub Discussions](https://github.com/wekafs/weka-nri-cpuset/discussions)
+- 🐛 **Issues**: Report bugs via [GitHub Issues](https://github.com/weka/nri-cpuset/issues)
+- 💬 **Discussions**: Join conversations in [GitHub Discussions](https://github.com/weka/nri-cpuset/discussions)
 
 ## Related Projects
 
