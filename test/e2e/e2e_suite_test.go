@@ -195,7 +195,7 @@ var _ = BeforeEach(func() {
 	// CRITICAL: Ensure worker count does not exceed available nodes
 	// Each worker gets exactly one dedicated node - no sharing, no cycling
 	if workerID > len(availableNodes) {
-		Fail(fmt.Sprintf("Worker count (%d) exceeds available nodes (%d). Reduce parallel workers (-p) or add more nodes.", 
+		Fail(fmt.Sprintf("Worker count (%d) exceeds available nodes (%d). Reduce parallel workers (-p) or add more nodes.",
 			workerID, len(availableNodes)))
 	}
 
@@ -208,7 +208,7 @@ var _ = BeforeEach(func() {
 	if failedTestNodes[selectedNode] {
 		// This worker cannot proceed - its assigned node failed and is quarantined
 		// Skip this test entirely to preserve debugging state
-		Skip(fmt.Sprintf("Worker %d assigned to failed node %s - skipping test to preserve debugging state", 
+		Skip(fmt.Sprintf("Worker %d assigned to failed node %s - skipping test to preserve debugging state",
 			workerID, selectedNode))
 	}
 

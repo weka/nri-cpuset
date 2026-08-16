@@ -2,9 +2,9 @@ package container
 
 import (
 	"fmt"
-	"sort"
 	"github.com/containerd/nri/pkg/api"
 	"github.com/weka/nri-cpuset/pkg/numa"
+	"sort"
 )
 
 // HasIntegerSemantics determines if a container meets the criteria for integer pod classification.

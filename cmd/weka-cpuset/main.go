@@ -172,7 +172,6 @@ func runPlugin(cmd *cobra.Command, args []string) error {
 		return p.getCachedPodsAndContainers()
 	})
 
-
 	// Start background update processor AFTER stub is initialized
 	go p.processBackgroundUpdates()
 
@@ -337,11 +336,11 @@ func (p *plugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, contai
 func (p *plugin) getCachedContainers() ([]*api.Container, error) {
 	p.cachedContainersMu.RLock()
 	defer p.cachedContainersMu.RUnlock()
-	
+
 	if p.cachedContainers == nil {
 		return nil, fmt.Errorf("no cached containers available")
 	}
-	
+
 	// Return a copy to avoid race conditions
 	result := make([]*api.Container, len(p.cachedContainers))
 	copy(result, p.cachedContainers)
@@ -352,18 +351,18 @@ func (p *plugin) getCachedContainers() ([]*api.Container, error) {
 func (p *plugin) getCachedPodsAndContainers() ([]*api.PodSandbox, []*api.Container, error) {
 	p.cachedContainersMu.RLock()
 	defer p.cachedContainersMu.RUnlock()
-	
+
 	if p.cachedContainers == nil || p.cachedPods == nil {
 		return nil, nil, fmt.Errorf("no cached pods/containers available")
 	}
-	
+
 	// Return copies to avoid race conditions
 	pods := make([]*api.PodSandbox, len(p.cachedPods))
 	copy(pods, p.cachedPods)
-	
+
 	containers := make([]*api.Container, len(p.cachedContainers))
 	copy(containers, p.cachedContainers)
-	
+
 	return pods, containers, nil
 }
 
@@ -371,14 +370,14 @@ func (p *plugin) getCachedPodsAndContainers() ([]*api.PodSandbox, []*api.Contain
 func (p *plugin) updateCachedContainers(container *api.Container, isAdd bool) {
 	p.cachedContainersMu.Lock()
 	defer p.cachedContainersMu.Unlock()
-	
+
 	if p.cachedContainers == nil {
 		if isAdd {
 			p.cachedContainers = []*api.Container{container}
 		}
 		return
 	}
-	
+
 	if isAdd {
 		// Add container to cache
 		p.cachedContainers = append(p.cachedContainers, container)
@@ -401,7 +400,7 @@ func (p *plugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
 func (p *plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	modeStr := containerPkg.DetermineContainerMode(pod, container)
 
-	fmt.Printf("DEBUG: CreateContainer called for %s container %s/%s (container %s)\n", 
+	fmt.Printf("DEBUG: CreateContainer called for %s container %s/%s (container %s)\n",
 		modeStr, pod.Namespace, pod.Name, safeShortID(container.Id))
 
 	// Note: We update cached containers after successful allocation, not here
@@ -419,7 +418,7 @@ func (p *plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 }
 
 func (p *plugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container, r *api.LinuxResources) ([]*api.ContainerUpdate, error) {
-	fmt.Printf("DEBUG: UpdateContainer called for container %s in pod %s/%s\n", 
+	fmt.Printf("DEBUG: UpdateContainer called for container %s in pod %s/%s\n",
 		safeShortID(container.Id), pod.Namespace, pod.Name)
 
 	// NEW STATELESS ARCHITECTURE: Use stateless update handling with global lock
@@ -548,16 +547,16 @@ func (p *plugin) handleAnnotatedContainer(pod *api.PodSandbox, container *api.Co
 				},
 			},
 		}
-		
+
 		// Set the allocated CPU assignment from the adjustment
-		if adjustment.Linux != nil && adjustment.Linux.Resources != nil && 
+		if adjustment.Linux != nil && adjustment.Linux.Resources != nil &&
 			adjustment.Linux.Resources.Cpu != nil {
 			updatedContainer.Linux.Resources.Cpu.Cpus = adjustment.Linux.Resources.Cpu.Cpus
 		}
-		
+
 		// Update the cache with the allocated CPU assignment
 		p.updateCachedContainers(updatedContainer, true)
-		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n", 
+		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n",
 			safeShortID(container.Id), updatedContainer.Linux.Resources.Cpu.Cpus)
 	}
 
@@ -616,8 +615,8 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 
 	// Get forbidden CPUs from annotation (should never use these)
 	forbidden := containerPkg.GetForbiddenCPUs(pod)
-	
-	fmt.Printf("DEBUG: Integer container %s - forbidden CPUs from annotation: %v\n", 
+
+	fmt.Printf("DEBUG: Integer container %s - forbidden CPUs from annotation: %v\n",
 		safeShortID(container.Id), forbidden)
 
 	// Use memory-based allocation method with proper synchronization and global locking
@@ -629,7 +628,7 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 
 	// Extract CPUs for logging
 	var cpus []int
-	if adjustment.Linux != nil && adjustment.Linux.Resources != nil && 
+	if adjustment.Linux != nil && adjustment.Linux.Resources != nil &&
 		adjustment.Linux.Resources.Cpu != nil && adjustment.Linux.Resources.Cpu.Cpus != "" {
 		cpus, _ = numa.ParseCPUList(adjustment.Linux.Resources.Cpu.Cpus)
 	}
@@ -649,16 +648,16 @@ func (p *plugin) handleIntegerContainer(pod *api.PodSandbox, container *api.Cont
 				},
 			},
 		}
-		
+
 		// Set the allocated CPU assignment from the adjustment
-		if adjustment.Linux != nil && adjustment.Linux.Resources != nil && 
+		if adjustment.Linux != nil && adjustment.Linux.Resources != nil &&
 			adjustment.Linux.Resources.Cpu != nil {
 			updatedContainer.Linux.Resources.Cpu.Cpus = adjustment.Linux.Resources.Cpu.Cpus
 		}
-		
-		// Update the cache with the allocated CPU assignment  
+
+		// Update the cache with the allocated CPU assignment
 		p.updateCachedContainers(updatedContainer, true)
-		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n", 
+		fmt.Printf("DEBUG: Updated cached containers after successful allocation for %s with CPUs: %s\n",
 			safeShortID(container.Id), updatedContainer.Linux.Resources.Cpu.Cpus)
 	}
 

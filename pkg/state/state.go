@@ -69,7 +69,7 @@ type Manager struct {
 	mu sync.RWMutex
 
 	// Synchronization state tracking
-	synchronized bool // True after initial Synchronize() completes
+	synchronized bool       // True after initial Synchronize() completes
 	syncCond     *sync.Cond // Condition variable to wait for synchronization
 
 	// annotRef[cpu] -> refcount (annotated sharing)
@@ -91,7 +91,7 @@ type Manager struct {
 	pendingUpdateCallback   func([]*api.ContainerUpdate)
 
 	// Container query callback for state synchronization
-	containerQueryCallback  func() ([]*api.Container, error)
+	containerQueryCallback func() ([]*api.Container, error)
 	// Pod and container query callback for proper classification
 	podContainerQueryCallback func() ([]*api.PodSandbox, []*api.Container, error)
 
@@ -110,7 +110,7 @@ func (m *Manager) GetAllocationLock() *sync.Mutex {
 func (m *Manager) waitForSynchronization() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	
+
 	for !m.synchronized {
 		fmt.Printf("DEBUG: Waiting for initial synchronization to complete...\n")
 		m.syncCond.Wait()
@@ -120,10 +120,10 @@ func (m *Manager) waitForSynchronization() {
 
 func NewManager() *Manager {
 	m := &Manager{
-		annotRef:             make(map[int]int),
-		intOwner:             make(map[int]string),
-		byCID:                make(map[string]*ContainerInfo),
-		synchronized:         false,
+		annotRef:     make(map[int]int),
+		intOwner:     make(map[int]string),
+		byCID:        make(map[string]*ContainerInfo),
+		synchronized: false,
 		// Note: We maintain state based on Synchronize() + incremental updates
 	}
 	m.syncCond = sync.NewCond(&m.mu)
@@ -150,10 +150,6 @@ func (m *Manager) SetPodContainerQueryCallback(callback func() ([]*api.PodSandbo
 	defer m.mu.Unlock()
 	m.podContainerQueryCallback = callback
 }
-
-
-
-
 
 // scheduleSharedPoolUpdate schedules a debounced shared pool update
 // buildSharedPoolUpdatesLocked recomputes the shared pool and returns cpuset
@@ -208,7 +204,7 @@ func (m *Manager) scheduleSharedPoolUpdate(alloc Allocator) {
 		// This ensures shared pool updates don't interfere with ongoing container allocations
 		m.allocationMu.Lock()
 		defer m.allocationMu.Unlock()
-		
+
 		m.mu.Lock()
 		fmt.Printf("DEBUG: scheduleSharedPoolUpdate acquired locks\n")
 
@@ -282,7 +278,7 @@ type ReallocationPlan struct {
 func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Container, alloc Allocator) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	// STEP 1: Wait for initial synchronization to complete
 	m.waitForSynchronization()
-	
+
 	// STEP 2: GLOBAL ALLOCATION LOCK - prevents ALL race conditions
 	m.allocationMu.Lock()
 	defer m.allocationMu.Unlock()
@@ -303,7 +299,7 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 		// SUCCESS: No conflicts, record atomically and return
 		fmt.Printf("DEBUG: No conflicts for annotated container %s, recording atomically\n", safeShortID(container.Id))
 		adjustment := m.createAnnotatedAdjustment(result)
-		
+
 		// Record state atomically
 		m.mu.Lock()
 		m.recordAnnotatedContainerUnsafe(container, pod, result.CPUs)
@@ -326,7 +322,7 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 
 	// STEP 4: Handle conflicts with reallocation
 	fmt.Printf("DEBUG: Conflicts detected for annotated container %s, attempting reallocation: %v\n", safeShortID(container.Id), err)
-	
+
 	cpuList, exists := pod.Annotations[WekaAnnotation]
 	if !exists {
 		return nil, nil, fmt.Errorf("missing %s annotation", WekaAnnotation)
@@ -357,7 +353,7 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 	updates = append(updates, m.buildSharedPoolUpdatesLocked(alloc)...)
 	m.mu.Unlock()
 
-	fmt.Printf("DEBUG: Successfully planned reallocation of %d containers for annotated container %s\n", 
+	fmt.Printf("DEBUG: Successfully planned reallocation of %d containers for annotated container %s\n",
 		len(reallocationPlan), safeShortID(container.Id))
 
 	return adjustment, updates, nil
@@ -367,14 +363,14 @@ func (m *Manager) AllocateAnnotated(pod *api.PodSandbox, container *api.Containe
 // Use StatelessAllocateAnnotated instead
 func (m *Manager) AllocateAnnotatedWithReallocation(pod *api.PodSandbox, alloc Allocator) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	fmt.Printf("WARNING: Using deprecated AllocateAnnotatedWithReallocation, use StatelessAllocateAnnotated instead\n")
-	
+
 	// Create a temporary container for backward compatibility
 	tempContainer := &api.Container{
 		Id:           fmt.Sprintf("temp-%s", pod.Uid),
 		PodSandboxId: pod.Id,
 		Name:         "temp-container",
 	}
-	
+
 	return m.StatelessAllocateAnnotated(pod, tempContainer, alloc)
 }
 
@@ -663,7 +659,7 @@ func (m *Manager) GetContainerInfo(containerID string) *ContainerInfo {
 }
 
 func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Container, alloc Allocator) ([]*api.ContainerUpdate, error) {
-	
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -678,7 +674,6 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 		fmt.Printf("Synchronizing: filtering out %d stopped containers from %d total\n", stoppedCount, len(containers))
 	}
 
-
 	// Clear existing state (including any invalid containers from previous runs)
 	fmt.Printf("CRITICAL DEBUG: Synchronize() CLEARING STATE - before clear: intOwner=%d entries, annotRef=%d entries, byCID=%d entries\n", len(m.intOwner), len(m.annotRef), len(m.byCID))
 	for cpu, owner := range m.intOwner {
@@ -690,7 +685,6 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 	fmt.Printf("CRITICAL DEBUG: Synchronize() STATE CLEARED - now: intOwner=%d entries, annotRef=%d entries, byCID=%d entries\n", len(m.intOwner), len(m.annotRef), len(m.byCID))
 	// Also clear any pending reallocation plans from previous failed operations
 	m.pendingReallocationPlan = nil
-
 
 	// Separate containers by type for prioritized processing
 	var annotatedContainers []*api.Container
@@ -1064,7 +1058,7 @@ func (m *Manager) Synchronize(pods []*api.PodSandbox, containers []*api.Containe
 	// NOTE: We already hold m.mu lock from the beginning of this function
 	m.synchronized = true
 	m.syncCond.Broadcast() // Wake up any operations waiting for synchronization
-	
+
 	fmt.Printf("DEBUG: Synchronize() completed - state manager now synchronized\n")
 	return updates, nil
 }
@@ -1294,7 +1288,7 @@ func (m *Manager) AtomicAllocateAndRecordAnnotated(pod *api.PodSandbox, containe
 		m.annotRef[cpu]++
 	}
 
-	fmt.Printf("DEBUG: Atomically allocated and recorded annotated container %s with %d CPUs (annotRef now has %d entries)\n", 
+	fmt.Printf("DEBUG: Atomically allocated and recorded annotated container %s with %d CPUs (annotRef now has %d entries)\n",
 		safeShortID(container.Id), len(result.CPUs), len(m.annotRef))
 
 	return adjustment, nil, nil
@@ -1305,13 +1299,13 @@ func (m *Manager) AtomicAllocateAndRecordAnnotated(pod *api.PodSandbox, containe
 func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container, alloc Allocator, forbidden []int) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	// STEP 1: Wait for initial synchronization to complete
 	m.waitForSynchronization()
-	
+
 	// STEP 2: GLOBAL ALLOCATION LOCK - prevents ALL race conditions
 	m.allocationMu.Lock()
 	defer m.allocationMu.Unlock()
 
 	fmt.Printf("DEBUG: AllocateInteger acquired global lock for container %s\n", safeShortID(container.Id))
-	
+
 	// CRITICAL DEBUG: Log current state when entering allocation
 	m.mu.RLock()
 	fmt.Printf("DEBUG: AllocateInteger ENTRY STATE - intOwner has %d entries, annotRef has %d entries, byCID has %d entries\n", len(m.intOwner), len(m.annotRef), len(m.byCID))
@@ -1366,7 +1360,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 				return nil, nil, fmt.Errorf("integer container allocation rejected: conflicts with annotated containers on CPUs %v", conflictCPUs)
 			}
 		}
-		
+
 		fmt.Printf("DEBUG: Integer allocation failed for container %s: %v\n", safeShortID(container.Id), err)
 		return nil, nil, fmt.Errorf("failed to allocate CPUs: %w", err)
 	}
@@ -1375,7 +1369,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 	m.mu.RLock()
 	var conflicts []int
 	var conflictOwners []string
-	
+
 	for _, cpu := range cpus {
 		if existingOwner := m.intOwner[cpu]; existingOwner != "" {
 			conflicts = append(conflicts, cpu)
@@ -1397,7 +1391,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 	// Even in "stateless" architecture, we need to track containers for RemoveContainer() calls
 	// The "stateless" part refers to querying fresh reserved CPUs, not avoiding all state
 	m.mu.Lock()
-	
+
 	info := &ContainerInfo{
 		ID:        container.Id,
 		Mode:      ModeInteger,
@@ -1406,9 +1400,9 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 		PodUID:    pod.Uid,
 		CreatedAt: time.Now(),
 	}
-	
+
 	m.byCID[container.Id] = info
-	
+
 	// Record integer CPU ownership
 	for _, cpu := range cpus {
 		m.intOwner[cpu] = container.Id
@@ -1422,7 +1416,7 @@ func (m *Manager) AllocateInteger(pod *api.PodSandbox, container *api.Container,
 	updates := m.buildSharedPoolUpdatesLocked(alloc)
 
 	m.mu.Unlock()
-	
+
 	fmt.Printf("DEBUG: StatelessAllocateInteger - recorded container %s in state with CPUs %v\n", safeShortID(container.Id), cpus)
 
 	// STEP 7: Create adjustment
@@ -1492,13 +1486,13 @@ func (m *Manager) getFreshReservedCPUsWithContext(pods []*api.PodSandbox, contai
 // queryReservedCPUsFromCgroups directly queries the cgroup filesystem to see what CPUs are currently assigned
 func (m *Manager) queryReservedCPUsFromCgroups() []int {
 	fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - querying cgroup filesystem for current CPU assignments\n")
-	
+
 	// For now, fall back to the original callback-based approach
 	// TODO: Implement direct cgroup querying in future iteration
 	pods, containers, err := m.queryRunningPodsAndContainers()
 	if err != nil {
 		fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - pod-container query failed: %v, trying containers only\n", err)
-		
+
 		// Fallback to container-only query
 		containers, err := m.queryRunningContainers()
 		if err != nil {
@@ -1513,7 +1507,7 @@ func (m *Manager) queryReservedCPUsFromCgroups() []int {
 
 	reserved := make(map[int]struct{})
 
-	// Extract CPU assignments from live container data  
+	// Extract CPU assignments from live container data
 	for _, container := range containers {
 		if container == nil {
 			continue
@@ -1526,7 +1520,7 @@ func (m *Manager) queryReservedCPUsFromCgroups() []int {
 			var err error
 			cpus, err = numa.ParseCPUList(container.Linux.Resources.Cpu.Cpus)
 			if err != nil {
-				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - failed to parse CPU list '%s' for container %s: %v\n", 
+				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - failed to parse CPU list '%s' for container %s: %v\n",
 					container.Linux.Resources.Cpu.Cpus, safeShortID(container.Id), err)
 				continue
 			}
@@ -1540,7 +1534,7 @@ func (m *Manager) queryReservedCPUsFromCgroups() []int {
 			// IMPROVED FIX: Additional system container filtering based on CPU assignment pattern
 			// System containers often have access to all CPUs, which indicates they're not exclusive
 			if len(cpus) > 50 { // If container has access to more than 50 CPUs, it's likely a system container
-				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping container %s with broad CPU access (%d CPUs) - likely system container\n", 
+				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping container %s with broad CPU access (%d CPUs) - likely system container\n",
 					safeShortID(container.Id), len(cpus))
 				continue
 			}
@@ -1548,20 +1542,20 @@ func (m *Manager) queryReservedCPUsFromCgroups() []int {
 			// IMPROVED FIX: Check if this container has exclusive CPU allocation semantics using pod-based classification
 			if !m.hasExclusiveCPUSemantics(container, pod) {
 				if pod != nil {
-					fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping non-exclusive container %s (pod %s/%s)\n", 
+					fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping non-exclusive container %s (pod %s/%s)\n",
 						safeShortID(container.Id), pod.Namespace, pod.Name)
 				} else {
-					fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping non-exclusive container %s (no pod info)\n", 
+					fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - skipping non-exclusive container %s (no pod info)\n",
 						safeShortID(container.Id))
 				}
 				continue
 			}
 
 			if pod != nil {
-				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - exclusive container %s (pod %s/%s) has CPU assignment %v (%d CPUs)\n", 
+				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - exclusive container %s (pod %s/%s) has CPU assignment %v (%d CPUs)\n",
 					safeShortID(container.Id), pod.Namespace, pod.Name, cpus, len(cpus))
 			} else {
-				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - exclusive container %s (no pod info) has CPU assignment %v (%d CPUs)\n", 
+				fmt.Printf("DEBUG: queryReservedCPUsFromCgroups() - exclusive container %s (no pod info) has CPU assignment %v (%d CPUs)\n",
 					safeShortID(container.Id), cpus, len(cpus))
 			}
 			for _, cpu := range cpus {
@@ -1582,24 +1576,24 @@ func (m *Manager) queryReservedCPUsFromCgroups() []int {
 // getFreshReservedCPUsFromMemory - fallback to in-memory maps (old approach)
 func (m *Manager) getFreshReservedCPUsFromMemory() []int {
 	reserved := make(map[int]struct{})
-	
+
 	fmt.Printf("DEBUG: getFreshReservedCPUsFromMemory() - FALLBACK - intOwner map has %d entries, annotRef map has %d entries\n", len(m.intOwner), len(m.annotRef))
-	
+
 	// Add annotated CPUs
 	for cpu := range m.annotRef {
 		reserved[cpu] = struct{}{}
 	}
-	
+
 	// Add integer CPUs
 	for cpu := range m.intOwner {
 		reserved[cpu] = struct{}{}
 	}
-	
+
 	var result []int
 	for cpu := range reserved {
 		result = append(result, cpu)
 	}
-	
+
 	fmt.Printf("DEBUG: getFreshReservedCPUsFromMemory() - FALLBACK returned %d CPUs: %v\n", len(result), result)
 	return result
 }
@@ -1628,12 +1622,12 @@ func (m *Manager) getFreshIntegerReservedCPUs() []int {
 			continue
 		}
 
-		// Extract CPUs from container resources  
+		// Extract CPUs from container resources
 		if container.Linux != nil && container.Linux.Resources != nil &&
 			container.Linux.Resources.Cpu != nil && container.Linux.Resources.Cpu.Cpus != "" {
 			cpus, err := numa.ParseCPUList(container.Linux.Resources.Cpu.Cpus)
 			if err != nil {
-				fmt.Printf("DEBUG: getFreshIntegerReservedCPUs() - failed to parse CPU list for integer container %s: %v\n", 
+				fmt.Printf("DEBUG: getFreshIntegerReservedCPUs() - failed to parse CPU list for integer container %s: %v\n",
 					safeShortID(container.Id), err)
 				continue
 			}
@@ -1683,7 +1677,6 @@ func (m *Manager) queryRunningContainers() ([]*api.Container, error) {
 		return containers, nil
 	}
 
-
 	return nil, fmt.Errorf("no container query method available")
 }
 
@@ -1705,12 +1698,11 @@ func (m *Manager) queryRunningPodsAndContainers() ([]*api.PodSandbox, []*api.Con
 	return nil, nil, fmt.Errorf("no pod-container query method available")
 }
 
-
 // isIntegerContainer checks if a container should be treated as an integer container
 func (m *Manager) isIntegerContainer(container *api.Container) bool {
 	// Check if container has integer CPU semantics (whole number of CPUs)
-	if container.Linux == nil || container.Linux.Resources == nil || 
-	   container.Linux.Resources.Cpu == nil {
+	if container.Linux == nil || container.Linux.Resources == nil ||
+		container.Linux.Resources.Cpu == nil {
 		return false
 	}
 
@@ -1747,24 +1739,24 @@ func (m *Manager) hasExclusiveCPUSemantics(container *api.Container, pod *api.Po
 
 	// Use proper container classification based on pod information
 	mode := m.determineContainerMode(pod, container)
-	
+
 	switch mode {
 	case "annotated", "integer":
-		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has mode %s - requires exclusive CPUs\n", 
+		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has mode %s - requires exclusive CPUs\n",
 			safeShortID(container.Id), pod.Namespace, pod.Name, mode)
 		return true
 	case "shared":
-		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has mode %s - does not require exclusive CPUs\n", 
+		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has mode %s - does not require exclusive CPUs\n",
 			safeShortID(container.Id), pod.Namespace, pod.Name, mode)
 		return false
 	default:
-		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has unknown mode %s - defaulting to no exclusivity\n", 
+		fmt.Printf("DEBUG: hasExclusiveCPUSemantics() - container %s (pod %s/%s) has unknown mode %s - defaulting to no exclusivity\n",
 			safeShortID(container.Id), pod.Namespace, pod.Name, mode)
 		return false
 	}
 }
 
-// getFreshAnnotatedCPUs returns CPUs reserved by annotated containers  
+// getFreshAnnotatedCPUs returns CPUs reserved by annotated containers
 // TRUE STATELESS IMPLEMENTATION: Query live annotated container state
 func (m *Manager) getFreshAnnotatedCPUs() []int {
 	// STATELESS APPROACH: Get live container data from runtime
@@ -1793,7 +1785,7 @@ func (m *Manager) getFreshAnnotatedCPUs() []int {
 			container.Linux.Resources.Cpu != nil && container.Linux.Resources.Cpu.Cpus != "" {
 			cpus, err := numa.ParseCPUList(container.Linux.Resources.Cpu.Cpus)
 			if err != nil {
-				fmt.Printf("DEBUG: getFreshAnnotatedCPUs() - failed to parse CPU list for annotated container %s: %v\n", 
+				fmt.Printf("DEBUG: getFreshAnnotatedCPUs() - failed to parse CPU list for annotated container %s: %v\n",
 					safeShortID(container.Id), err)
 				continue
 			}
@@ -1807,7 +1799,7 @@ func (m *Manager) getFreshAnnotatedCPUs() []int {
 	return annotated
 }
 
-// getFreshAnnotatedCPUsFromMemory - fallback to in-memory maps (old approach)  
+// getFreshAnnotatedCPUsFromMemory - fallback to in-memory maps (old approach)
 func (m *Manager) getFreshAnnotatedCPUsFromMemory() []int {
 	var annotated []int
 	fmt.Printf("DEBUG: getFreshAnnotatedCPUsFromMemory() - FALLBACK - annotRef map has %d entries\n", len(m.annotRef))
@@ -1822,7 +1814,7 @@ func (m *Manager) getFreshAnnotatedCPUsFromMemory() []int {
 func (m *Manager) isContainerManagedByNRI(container *api.Container) bool {
 	// Strategy: Only count containers that have specific, exclusive CPU assignments
 	// System containers typically have broad CPU access (0-63) and should be ignored
-	
+
 	if container.Linux == nil || container.Linux.Resources == nil ||
 		container.Linux.Resources.Cpu == nil || container.Linux.Resources.Cpu.Cpus == "" {
 		return false
@@ -1837,7 +1829,7 @@ func (m *Manager) isContainerManagedByNRI(container *api.Container) bool {
 	// - Specific, non-overlapping CPU assignments (not 0-63)
 	// - Reasonable CPU counts (not all cores)
 	// - Integer CPU semantics for exclusive allocation
-	
+
 	// If container has most/all CPUs, it's likely a system container
 	if len(cpus) > 50 { // More than 50 CPUs suggests system container with broad access
 		fmt.Printf("DEBUG: isContainerManagedByNRI() - container %s has %d CPUs (system container)\n", safeShortID(container.Id), len(cpus))
@@ -1860,9 +1852,9 @@ func (m *Manager) isContainerManagedByNRI(container *api.Container) bool {
 func (m *Manager) isAnnotatedContainer(container *api.Container) bool {
 	// For now, we can't easily determine this without pod information in the stateless context
 	// This would require querying pod annotations from the API server
-	// As a heuristic, assume containers with very specific CPU assignments (non-sequential) 
+	// As a heuristic, assume containers with very specific CPU assignments (non-sequential)
 	// might be annotated containers
-	
+
 	// TODO: Implement proper pod annotation checking via Kubernetes API
 	// For now, return false to avoid false positives
 	fmt.Printf("DEBUG: isAnnotatedContainer() - container %s annotation check not implemented (assuming false)\n", safeShortID(container.Id))
@@ -1879,14 +1871,14 @@ func (m *Manager) recordAnnotatedContainerUnsafe(container *api.Container, pod *
 		PodUID:    pod.Uid,
 		CreatedAt: time.Now(),
 	}
-	
+
 	m.byCID[container.Id] = info
-	
+
 	// Update annotation reference counts
 	for _, cpu := range cpus {
 		m.annotRef[cpu]++
 	}
-	
+
 	fmt.Printf("DEBUG: Recorded annotated container %s with CPUs %v\n", safeShortID(container.Id), cpus)
 }
 
@@ -1911,7 +1903,7 @@ func (m *Manager) findFreshConflictingContainers(requestedCPUs []int) (map[strin
 		requestedCPUSet[cpu] = struct{}{}
 	}
 
-	fmt.Printf("DEBUG: findFreshConflictingContainers() - checking %d containers for conflicts with CPUs %v\n", 
+	fmt.Printf("DEBUG: findFreshConflictingContainers() - checking %d containers for conflicts with CPUs %v\n",
 		len(containers), requestedCPUs)
 
 	// Check each container for CPU conflicts
@@ -1928,7 +1920,7 @@ func (m *Manager) findFreshConflictingContainers(requestedCPUs []int) (map[strin
 
 		cpus, err := numa.ParseCPUList(container.Linux.Resources.Cpu.Cpus)
 		if err != nil {
-			fmt.Printf("DEBUG: findFreshConflictingContainers() - failed to parse CPU list for container %s: %v\n", 
+			fmt.Printf("DEBUG: findFreshConflictingContainers() - failed to parse CPU list for container %s: %v\n",
 				safeShortID(container.Id), err)
 			continue
 		}
@@ -1973,7 +1965,7 @@ func (m *Manager) findFreshConflictingContainers(requestedCPUs []int) (map[strin
 				}
 
 				conflictingContainers[container.Id] = info
-				fmt.Printf("DEBUG: findFreshConflictingContainers() - found conflicting integer container %s with CPUs %v (conflicts: %v)\n", 
+				fmt.Printf("DEBUG: findFreshConflictingContainers() - found conflicting integer container %s with CPUs %v (conflicts: %v)\n",
 					safeShortID(container.Id), cpus, conflictCPUs)
 			}
 		}
@@ -1997,11 +1989,11 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 		}
 	}
 	m.mu.RUnlock()
-	
+
 	if len(conflictingContainers) == 0 {
 		// No conflicts found - this means the CPUs are available for direct allocation
 		fmt.Printf("DEBUG: No conflicting containers found for requested CPUs %v - direct allocation possible\n", requestedCPUs)
-		
+
 		// Create adjustment for direct allocation
 		adjustment := &api.ContainerAdjustment{
 			Linux: &api.LinuxContainerAdjustment{
@@ -2012,34 +2004,34 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 				},
 			},
 		}
-		
+
 		// Return empty reallocation plan and valid adjustment
 		return []ReallocationPlan{}, adjustment, nil
 	}
-	
+
 	fmt.Printf("DEBUG: Found %d conflicting containers for reallocation\n", len(conflictingContainers))
-	
+
 	// Plan reallocation for each conflicting container
 	var plans []ReallocationPlan
 	allReserved := m.getReservedCPUsUnsafe()
-	
+
 	for containerID, container := range conflictingContainers {
 		newCPUs, canReallocate := alloc.CanReallocateInteger(container.CPUs, requestedCPUs, allReserved)
 		if !canReallocate {
 			return nil, nil, fmt.Errorf("cannot reallocate integer container %s", containerID)
 		}
-		
+
 		plans = append(plans, ReallocationPlan{
 			ContainerID: containerID,
 			OldCPUs:     container.CPUs,
 			NewCPUs:     newCPUs,
 			MemNodes:    nil, // No NUMA binding for integer containers
 		})
-		
+
 		// Update allReserved for next iteration
 		allReserved = m.updateReservedSetForPlan(allReserved, container.CPUs, newCPUs)
 	}
-	
+
 	// Create adjustment for the annotated container, including NUMA memory
 	// binding — the reallocation path must match createAnnotatedAdjustment
 	adjustment := &api.ContainerAdjustment{
@@ -2062,7 +2054,7 @@ func (m *Manager) calculateReallocationPlan(requestedCPUs []int, alloc Allocator
 func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annotatedContainer *api.Container, pod *api.PodSandbox, requestedCPUs []int) ([]*api.ContainerUpdate, error) {
 	// Create container updates for reallocation
 	var updates []*api.ContainerUpdate
-	
+
 	for _, plan := range plans {
 		update := &api.ContainerUpdate{
 			ContainerId: plan.ContainerID,
@@ -2076,10 +2068,10 @@ func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annota
 		}
 		updates = append(updates, update)
 	}
-	
+
 	// Apply state changes atomically
 	m.mu.Lock()
-	
+
 	// Remove old integer container assignments
 	for _, plan := range plans {
 		for _, cpu := range plan.OldCPUs {
@@ -2088,7 +2080,7 @@ func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annota
 			}
 		}
 	}
-	
+
 	// Add new integer container assignments
 	for _, plan := range plans {
 		container := m.byCID[plan.ContainerID]
@@ -2099,12 +2091,12 @@ func (m *Manager) executeReallocationPlanAtomic(plans []ReallocationPlan, annota
 			}
 		}
 	}
-	
+
 	// Record the annotated container
 	m.recordAnnotatedContainerUnsafe(annotatedContainer, pod, requestedCPUs)
-	
+
 	m.mu.Unlock()
-	
+
 	return updates, nil
 }
 
@@ -2338,7 +2330,7 @@ func (m *Manager) AtomicRecordAnnotatedContainer(container *api.Container, pod *
 		m.annotRef[cpu]++
 	}
 
-	fmt.Printf("DEBUG: Atomically recorded annotated container %s with %d CPUs (annotRef now has %d entries)\n", 
+	fmt.Printf("DEBUG: Atomically recorded annotated container %s with %d CPUs (annotRef now has %d entries)\n",
 		safeShortID(container.Id), len(cpus), len(m.annotRef))
 
 	return nil
@@ -2366,24 +2358,24 @@ func (m *Manager) RecordIntegerContainer(container *api.Container, pod *api.PodS
 	// Check for CPU conflicts BEFORE recording and REJECT conflicting allocations
 	var conflicts []int
 	var conflictOwners []string
-	
+
 	for _, cpu := range cpus {
 		if existingOwner := m.intOwner[cpu]; existingOwner != "" {
 			conflicts = append(conflicts, cpu)
 			conflictOwners = append(conflictOwners, safeShortID(existingOwner))
-			fmt.Printf("ERROR: CPU %d ownership conflict - new container %s conflicts with existing %s\n", 
+			fmt.Printf("ERROR: CPU %d ownership conflict - new container %s conflicts with existing %s\n",
 				cpu, safeShortID(container.Id), safeShortID(existingOwner))
 		}
 	}
 
 	// REJECT allocation if any conflicts detected
 	if len(conflicts) > 0 {
-		return fmt.Errorf("CPU exclusivity violation: container %s attempted to use CPUs %v already owned by containers %v - allocation rejected", 
+		return fmt.Errorf("CPU exclusivity violation: container %s attempted to use CPUs %v already owned by containers %v - allocation rejected",
 			safeShortID(container.Id), conflicts, conflictOwners)
 	}
 
 	// ENHANCED DEBUG LOG FOR RECORDING
-	fmt.Printf("DEBUG: Recording integer container %s with CPUs %v (before: intOwner=%d entries)\n", 
+	fmt.Printf("DEBUG: Recording integer container %s with CPUs %v (before: intOwner=%d entries)\n",
 		safeShortID(container.Id), cpus, len(m.intOwner))
 
 	// Create container info
@@ -2404,12 +2396,12 @@ func (m *Manager) RecordIntegerContainer(container *api.Container, pod *api.PodS
 		fmt.Printf("DEBUG: Assigned CPU %d to integer container %s\n", cpu, safeShortID(container.Id))
 	}
 
-	fmt.Printf("DEBUG: Recorded integer container %s with CPUs %v (after: intOwner=%d entries)\n", 
+	fmt.Printf("DEBUG: Recorded integer container %s with CPUs %v (after: intOwner=%d entries)\n",
 		safeShortID(container.Id), cpus, len(m.intOwner))
-	
+
 	// CRITICAL FIX: Validate state consistency after recording
 	m.validateStateConsistency()
-	
+
 	return nil
 }
 
@@ -2420,12 +2412,12 @@ func (m *Manager) validateStateConsistency() {
 	orphanedCPUs := make([]int, 0)
 	for cpu, containerID := range m.intOwner {
 		if info := m.byCID[containerID]; info == nil {
-			fmt.Printf("WARNING: State corruption - CPU %d owned by missing container %s\n", 
+			fmt.Printf("WARNING: State corruption - CPU %d owned by missing container %s\n",
 				cpu, safeShortID(containerID))
 			orphanedOwners++
 			orphanedCPUs = append(orphanedCPUs, cpu)
 		} else if info.Mode != ModeInteger {
-			fmt.Printf("WARNING: State corruption - CPU %d owned by non-integer container %s (mode=%s)\n", 
+			fmt.Printf("WARNING: State corruption - CPU %d owned by non-integer container %s (mode=%s)\n",
 				cpu, safeShortID(containerID), info.Mode)
 		}
 	}
@@ -2443,7 +2435,7 @@ func (m *Manager) validateStateConsistency() {
 		}
 	}
 
-	// Check for orphaned annotRef entries  
+	// Check for orphaned annotRef entries
 	orphanedAnnotations := 0
 	for cpu, count := range m.annotRef {
 		hasAnnotatedOwner := false
@@ -2458,15 +2450,14 @@ func (m *Manager) validateStateConsistency() {
 			}
 		}
 		if !hasAnnotatedOwner {
-			fmt.Printf("WARNING: State corruption - CPU %d has annotation count %d but no annotated container\n", 
+			fmt.Printf("WARNING: State corruption - CPU %d has annotation count %d but no annotated container\n",
 				cpu, count)
 			orphanedAnnotations++
 		}
 	}
 
 	if orphanedOwners > 0 || orphanedAnnotations > 0 {
-		fmt.Printf("ERROR: State corruption detected - %d orphaned owners, %d orphaned annotations\n", 
+		fmt.Printf("ERROR: State corruption detected - %d orphaned owners, %d orphaned annotations\n",
 			orphanedOwners, orphanedAnnotations)
 	}
 }
-

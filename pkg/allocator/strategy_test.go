@@ -87,15 +87,15 @@ var _ = Describe("CPU Allocation Strategy Tests", func() {
 			// This test reproduces the bug scenario: requesting 9 CPUs
 			// The bug was getting "0-3,11,32-34,61" which fragments cores
 			// We want to avoid CPU 0 and prioritize better allocation
-			
+
 			// Request 9 CPUs
 			cpus, err := allocator.AllocateExclusiveCPUs(9, []int{})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(cpus).To(HaveLen(9))
-			
+
 			// Should avoid CPU 0
 			Expect(cpus).ToNot(ContainElement(0), "Should avoid CPU 0")
-			
+
 			// Should not create the problematic pattern from the bug report
 			// The bug was: "0-3,11,32-34,61" - let's ensure we don't get that exact pattern
 			bugPattern := []int{0, 1, 2, 3, 11, 32, 33, 34, 61}
@@ -114,26 +114,26 @@ var _ = Describe("CPU Allocation Strategy Tests", func() {
 			// Test to show the allocation is now better than the reported bug
 			cpus, err := allocator.AllocateExclusiveCPUs(9, []int{})
 			Expect(err).ToNot(HaveOccurred())
-			
+
 			// Log the allocation for debugging
 			GinkgoWriter.Printf("Allocated 9 CPUs: %v\n", cpus)
-			
+
 			// Key requirements:
 			// 1. Should not include CPU 0
 			// 2. Should provide a more contiguous allocation than the bug pattern
 			// 3. Should be application-friendly for finding full cores
-			
+
 			Expect(cpus).ToNot(ContainElement(0))
-			
+
 			// The new allocation should be more contiguous/better than "0-3,11,32-34,61"
 			// We'll verify this by checking that we don't have the exact problematic gaps
 			hasProblematicGaps := false
-			
+
 			// Check if we have the same problematic gap pattern as the bug
 			if contains(cpus, 3) && contains(cpus, 11) && !contains(cpus, 4) && !contains(cpus, 5) {
 				hasProblematicGaps = true
 			}
-			
+
 			Expect(hasProblematicGaps).To(BeFalse(), "Should not have the same problematic gaps as the bug report")
 		})
 	})

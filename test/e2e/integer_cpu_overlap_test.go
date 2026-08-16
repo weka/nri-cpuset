@@ -16,7 +16,7 @@ import (
 func parseCPUListForOverlapTest(cpuList string) ([]int, error) {
 	cpus := make([]int, 0)
 	parts := strings.Split(cpuList, ",")
-	
+
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if strings.Contains(part, "-") {
@@ -45,7 +45,7 @@ func parseCPUListForOverlapTest(cpuList string) ([]int, error) {
 			cpus = append(cpus, cpu)
 		}
 	}
-	
+
 	return cpus, nil
 }
 
@@ -69,14 +69,14 @@ func findCPUOverlaps(cpus1, cpus2 []int) []int {
 	for _, cpu := range cpus1 {
 		cpuSet1[cpu] = struct{}{}
 	}
-	
+
 	var overlaps []int
 	for _, cpu := range cpus2 {
 		if _, exists := cpuSet1[cpu]; exists {
 			overlaps = append(overlaps, cpu)
 		}
 	}
-	
+
 	return overlaps
 }
 
@@ -115,19 +115,19 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 					GinkgoWriter.Printf("Error getting CPU set for pod1: %v\n", err)
 					return false
 				}
-				
+
 				cpuList, err := extractCPUList(output)
 				if err != nil {
 					GinkgoWriter.Printf("Error extracting CPU list from pod1 output: %v\n", err)
 					return false
 				}
-				
+
 				cpus, err := parseCPUListForOverlapTest(cpuList)
 				if err != nil {
 					GinkgoWriter.Printf("Error parsing CPU list for pod1: %v\n", err)
 					return false
 				}
-				
+
 				pod1CPUs = cpus
 				pod1CPUList = cpuList
 				GinkgoWriter.Printf("Pod1 CPUs: %v (from list: %s)\n", cpus, cpuList)
@@ -162,19 +162,19 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 					GinkgoWriter.Printf("Error getting CPU set for pod2: %v\n", err)
 					return false
 				}
-				
+
 				cpuList, err := extractCPUList(output)
 				if err != nil {
 					GinkgoWriter.Printf("Error extracting CPU list from pod2 output: %v\n", err)
 					return false
 				}
-				
+
 				cpus, err := parseCPUListForOverlapTest(cpuList)
 				if err != nil {
 					GinkgoWriter.Printf("Error parsing CPU list for pod2: %v\n", err)
 					return false
 				}
-				
+
 				pod2CPUs = cpus
 				pod2CPUList = cpuList
 				GinkgoWriter.Printf("Pod2 CPUs: %v (from list: %s)\n", cpus, cpuList)
@@ -183,7 +183,7 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 
 			By("Verifying CPU exclusivity - NO OVERLAPS ALLOWED")
 			overlaps := findCPUOverlaps(pod1CPUs, pod2CPUs)
-			
+
 			if len(overlaps) > 0 {
 				// Log detailed information about the bug
 				GinkgoWriter.Printf("CRITICAL BUG DETECTED!\n")
@@ -192,8 +192,8 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 				GinkgoWriter.Printf("Overlapping CPUs: %v\n", overlaps)
 				GinkgoWriter.Printf("This is a SEVERE CPU exclusivity violation!\n")
 			}
-			
-			Expect(overlaps).To(BeEmpty(), 
+
+			Expect(overlaps).To(BeEmpty(),
 				fmt.Sprintf("INTEGER CONTAINERS MUST HAVE EXCLUSIVE CPU ACCESS! Found overlapping CPUs: %v\n"+
 					"Pod1 (%s): %v\n"+
 					"Pod2 (%s): %v\n"+
@@ -273,10 +273,10 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 				"compute": {},
 				"drive":   {},
 			}
-			
+
 			pods := []*corev1.Pod{createdClientPod, createdComputePod, createdDrivePod}
 			names := []string{"client", "compute", "drive"}
-			
+
 			for i, pod := range pods {
 				name := names[i]
 				Eventually(func() bool {
@@ -284,17 +284,17 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 					if err != nil {
 						return false
 					}
-					
+
 					cpuList, err := extractCPUList(output)
 					if err != nil {
 						return false
 					}
-					
+
 					cpus, err := parseCPUListForOverlapTest(cpuList)
 					if err != nil {
 						return false
 					}
-					
+
 					containers[name] = cpus
 					GinkgoWriter.Printf("%s container CPUs: %v\n", name, cpus)
 					return len(cpus) > 0
@@ -303,7 +303,7 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 
 			By("Verifying no CPU overlaps between any containers")
 			var allOverlaps []string
-			
+
 			// Check client vs compute
 			overlaps := findCPUOverlaps(containers["client"], containers["compute"])
 			if len(overlaps) > 0 {
@@ -311,7 +311,7 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 				allOverlaps = append(allOverlaps, msg)
 				GinkgoWriter.Printf("BUG: %s\n", msg)
 			}
-			
+
 			// Check client vs drive
 			overlaps = findCPUOverlaps(containers["client"], containers["drive"])
 			if len(overlaps) > 0 {
@@ -319,7 +319,7 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 				allOverlaps = append(allOverlaps, msg)
 				GinkgoWriter.Printf("BUG: %s\n", msg)
 			}
-			
+
 			// Check compute vs drive
 			overlaps = findCPUOverlaps(containers["compute"], containers["drive"])
 			if len(overlaps) > 0 {
@@ -327,7 +327,7 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 				allOverlaps = append(allOverlaps, msg)
 				GinkgoWriter.Printf("BUG: %s\n", msg)
 			}
-			
+
 			if len(allOverlaps) > 0 {
 				GinkgoWriter.Printf("CRITICAL BUGS DETECTED:\n")
 				GinkgoWriter.Printf("Client CPUs: %v\n", containers["client"])
@@ -337,8 +337,8 @@ var _ = Describe("Integer Container CPU Exclusivity Bug Reproduction", Label("e2
 					GinkgoWriter.Printf("- %s\n", overlap)
 				}
 			}
-			
-			Expect(allOverlaps).To(BeEmpty(), 
+
+			Expect(allOverlaps).To(BeEmpty(),
 				fmt.Sprintf("All integer containers must have exclusive CPU access! Found overlaps: %v\n"+
 					"Client: %v\n"+
 					"Compute: %v\n"+
