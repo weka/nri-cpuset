@@ -173,6 +173,31 @@ var _ = Describe("Container lifecycle state handling", func() {
 		})
 	})
 
+	Describe("NUMA memory binding through reallocation", func() {
+		It("sets memory nodes on the annotated adjustment when conflicts force reallocation", func() {
+			intPod, intCtr := makeIntegerPodAndContainer("pod-i", "ctr-i", 2)
+			_, _, err := manager.AllocateInteger(intPod, intCtr, alloc, nil)
+			Expect(err).ToNot(HaveOccurred())
+			intCPUs := manager.GetContainerInfo("ctr-i").CPUs
+
+			annotPod := &api.PodSandbox{
+				Id:        "pod-a",
+				Uid:       "pod-a-uid",
+				Name:      "pod-a",
+				Namespace: "test",
+				Annotations: map[string]string{
+					// Conflict with the integer container's first CPU
+					WekaAnnotation: numa.FormatCPUList([]int{intCPUs[0], 7}),
+				},
+			}
+			annotCtr := &api.Container{Id: "ctr-a", PodSandboxId: "pod-a", Name: "annot"}
+			adjustment, _, err := manager.AllocateAnnotated(annotPod, annotCtr, alloc)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(adjustment.Linux.Resources.Cpu.Mems).ToNot(BeEmpty(),
+				"reallocation-path adjustment must carry NUMA memory binding like the direct path")
+		})
+	})
+
 	Describe("release on stop/remove", func() {
 		It("frees integer CPUs on stop, expands the shared pool, and makes the later remove a no-op", func() {
 			pod, ctr := makeSharedPodAndContainer("pod-s", "ctr-s")
