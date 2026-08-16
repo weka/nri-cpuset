@@ -20,20 +20,22 @@ The Weka NRI CPUSet Component enables fine-grained CPU and NUMA memory managemen
 ## Key Features
 
 - 🎯 **Precise CPU Pinning**: Pin containers to specific logical CPUs using annotations
-- 🚫 **Forbidden CPU Support**: Exclude specific CPUs from allocation using `weka.io/forbid-core-ids`
+- 🚫 **Forbidden CPU Support**: Exclude specific CPUs from allocation using `weka.io/forbid-core-ids`, preserved across shared pool updates and plugin restarts
 - 🔄 **Live Reassignment**: Dynamically reallocate integer containers when conflicts arise
-- 🧠 **NUMA-Aware**: Intelligent NUMA memory placement based on CPU assignments
+- 🧠 **NUMA-Aware**: Annotated pods get memory bound to the NUMA nodes of their assigned CPUs (including through reallocation); integer and shared pods keep unrestricted memory access
 - 🔧 **Sibling Core Optimization**: Prefer hyperthreaded siblings for better cache locality
-- ⚡ **Conflict Resolution**: Automatic resolution when annotated pods conflict with integer pods
-- 🛡️ **Transactional Updates**: Atomic operations with rollback on failure
-- 🏗️ **Cold-boot Guarantee**: Works from the first pod on node restart
+- ⚡ **Conflict Resolution**: Automatic resolution when annotated pods conflict with integer pods; shared containers are live-updated off newly reserved CPUs
+- 🛡️ **Transactional Updates**: Reallocation and shared-pool changes are carried in NRI responses and applied by the runtime as part of container creation/stop; a failed adjustment aborts the container instead of leaving partial state
+- 🩹 **Restart Recovery**: On plugin restart the state is rebuilt from running containers, and containers created while the plugin was down (unpinned) are repaired with proper exclusive assignments
+
+**Deployment-mode caveat**: only the direct host installation (runtime-launched plugin) guarantees pinning from the very first container after a node reboot. With the DaemonSet, containers started before the plugin pod comes up run unpinned until the plugin connects and repairs them; a dead runtime-launched plugin, conversely, is not restarted until containerd restarts. See [Deployment Methods](#deployment-methods).
 
 ## Quick Start
 
 ### Prerequisites
 
-- Kubernetes cluster with NRI-enabled container runtime (containerd or CRI-O)
-- Go 1.21+ (for building from source)
+- Kubernetes cluster with an NRI-enabled containerd (1.7+ with NRI enabled, or 2.0+ where it is on by default). CRI-O has NRI support but is untested with this plugin.
+- Go 1.24+ (for building from source)
 - `kubectl` configured for your cluster
 
 ### Deployment Methods
@@ -45,7 +47,6 @@ Deploy using Kubernetes manifests for easy management and updates:
 ```bash
 # Deploy the NRI plugin as a DaemonSet
 kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/rbac.yaml
-kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/configmap.yaml
 kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/daemonset.yaml
 ```
 
@@ -59,7 +60,13 @@ helm install weka-nri-cpuset ./deploy/helm/weka-nri-cpuset
 
 #### Method 2: Direct Host Installation
 
-For production deployments requiring cold-boot guarantees, install directly on cluster nodes:
+For production deployments requiring cold-boot guarantees, install directly on
+cluster nodes. Trade-off: containerd launches plugins from `/opt/nri/plugins`
+only at startup — if the plugin process dies later it is **not** relaunched
+until containerd restarts, whereas the DaemonSet is restarted by kubelet
+automatically. For a supervised host installation, run the binary under
+systemd (`Restart=always`) with `--socket=/var/run/nri/nri.sock` instead of
+the `plugin_path` mechanism.
 
 ##### For standard Kubernetes clusters:
 
@@ -100,13 +107,15 @@ The K3s script:
 
 #### Containerd Configuration
 
-Ensure NRI is enabled in your containerd configuration (`/etc/containerd/config.toml`):
+Containerd 2.0+ ships with NRI **enabled by default** (socket at
+`/var/run/nri/nri.sock`) — no configuration needed. This includes k3s
+v1.31+. For containerd 1.7.x, enable NRI in `/etc/containerd/config.toml`:
 
 ```toml
-[plugins."io.containerd.grpc.v1.nri"]
-  enable      = true
-  plugin_path = ["/opt/nri/plugins"]
-  socket_path = "/run/containerd/nri/nri.sock"
+[plugins."io.containerd.nri.v1.nri"]
+  disable     = false
+  plugin_path = "/opt/nri/plugins"
+  socket_path = "/var/run/nri/nri.sock"
   plugin_registration_timeout = "15s"
 ```
 
@@ -149,7 +158,9 @@ spec:
 
 ### Integer Pods (Automatic Exclusive Allocation)
 
-Pods with integer CPU requests get exclusive CPUs automatically:
+Guaranteed-QoS pods with integer CPU counts get exclusive CPUs automatically.
+This requires requests == limits for **both** CPU and memory, and the CPU
+count must be a whole number:
 
 ```yaml
 apiVersion: v1
@@ -330,14 +341,31 @@ sudo lsof /run/nri/nri.sock
 ### Debug Container CPU Assignments
 
 ```bash
-# Check container CPU assignments
-cat /sys/fs/cgroup/cpuset/kubepods/*/cpuset.cpus
+# Simplest: read the pinning as seen from inside the container
+kubectl exec <pod> -- grep -E 'Cpus_allowed_list|Mems_allowed_list' /proc/self/status
 
-# View NUMA memory assignments  
-cat /sys/fs/cgroup/cpuset/kubepods/*/cpuset.mems
+# Or on the node, via cgroup v2 (modern clusters)
+cat /sys/fs/cgroup/kubepods.slice/*/*/cpuset.cpus.effective
+
+# cgroup v1 (legacy)
+cat /sys/fs/cgroup/cpuset/kubepods/*/cpuset.cpus
 
 # Monitor CPU usage by core
 htop  # or similar tool
+```
+
+### Diagnosing frozen container lifecycle
+
+If pods get stuck in `ContainerCreating` or `Terminating` on a node, an NRI
+plugin problem may have wedged containerd's event dispatch:
+
+```bash
+# Report stuck pods and collect plugin logs
+./hack/diagnose-nri.sh
+
+# Also capture a Go goroutine dump from the plugin on affected nodes
+# (restarts the plugin, which un-wedges the node and re-synchronizes state)
+./hack/diagnose-nri.sh --dump
 ```
 
 ### Common Issues
@@ -375,21 +403,24 @@ make image IMAGE_TAG=dev
 # Run unit tests
 make test
 
-# Run end-to-end tests (requires cluster)
+# Run the full e2e suite against a local multi-node k3s-in-docker cluster
+# (requires docker + k3d; no NUMA/SMT coverage, everything else runs)
+make test-e2e-k3d
+
+# Run end-to-end tests against a live cluster
 make test-e2e-live KUBECONFIG=/path/to/kubeconfig
 ```
 
-### Contributing
-
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
 ### Testing
 
-The project includes comprehensive test suites:
+The project includes:
 
 - **Unit tests**: Test individual components and allocation logic
-- **Integration tests**: Test plugin integration with container runtime
-- **End-to-end tests**: Test complete workflows in live Kubernetes clusters
+- **End-to-end tests**: Test complete workflows against a real cluster — either
+  a disposable k3d cluster (`make test-e2e-k3d`) or a live cluster
+  (`make test-e2e-live`)
+- **Stress/chaos tests**: Separate suite (`make test-stress`) exercising the
+  plugin under sustained load; intended for large nodes
 
 ## Architecture
 
@@ -406,17 +437,15 @@ The plugin registers with `index = 99` to execute after topology-aware plugins. 
 
 ## Compatibility
 
-### Kubernetes Versions
-
-| Kubernetes | Containerd | Status |
-|------------|------------|--------|
-| 1.24+ | 1.6.0+ | ✅ Supported |
-
 ### Container Runtimes
 
 | Runtime | Version | NRI Support | Status |
 |---------|---------|-------------|--------|
-| containerd | 1.7.0+ | Native | ✅ Fully supported |
+| containerd | 1.7.x | Native (must be enabled in config) | ✅ Supported |
+| containerd | 2.0+ | Native (enabled by default) | ✅ Fully supported |
+
+Kubernetes version follows the containerd requirement; k3s v1.31+ ships
+containerd 2.x with NRI enabled out of the box.
 
 ### Operating Systems
 
