@@ -61,8 +61,8 @@ jobs:
       # artifacts (re-runs then find no new commits and skip).
       - name: Check quay credentials
         run: |
-          if [ -z "${{ secrets.QUAY_USERNAME }}" ] || [ -z "${{ secrets.QUAY_PASSWORD }}" ]; then
-            echo "::error::QUAY_USERNAME / QUAY_PASSWORD are empty. They must be repository-level Actions SECRETS (Settings -> Secrets and variables -> Actions -> Secrets tab), with exactly these names. Variables or environment-scoped secrets are not visible to this workflow."
+          if [ -z "${{ secrets.QUAY_IO_USERNAME }}" ] || [ -z "${{ secrets.QUAY_IO_PASSWORD }}" ]; then
+            echo "::error::QUAY_IO_USERNAME / QUAY_IO_PASSWORD are empty. They must be repository-level Actions SECRETS (Settings -> Secrets and variables -> Actions -> Secrets tab), with exactly these names. Variables or environment-scoped secrets are not visible to this workflow."
             exit 1
           fi
 
@@ -86,7 +86,7 @@ jobs:
             # Build exactly what the tag points at, not the current HEAD
             git checkout "refs/tags/${TAG}"
           else
-            TAG="${{ steps.tag.outputs.release_tag }}"
+            TAG="${{ steps.semver.outputs.new_tag }}"
           fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -96,7 +96,7 @@ jobs:
 
       - name: Log in to quay.io
         if: steps.tag.outputs.release_tag != ''
-        run: echo "${{ secrets.QUAY_PASSWORD }}" | docker login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
+        run: echo "${{ secrets.QUAY_IO_PASSWORD }}" | docker login quay.io -u "${{ secrets.QUAY_IO_USERNAME }}" --password-stdin
 
       - name: Install Dagger CLI
         if: steps.tag.outputs.release_tag != ''
@@ -124,13 +124,13 @@ jobs:
       - name: Publish image + chart under semver (dagger push-helm)
         if: steps.tag.outputs.release_tag != ''
         env:
-          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
-          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+          QUAY_IO_USERNAME: ${{ secrets.QUAY_IO_USERNAME }}
+          QUAY_IO_PASSWORD: ${{ secrets.QUAY_IO_PASSWORD }}
         run: |
           dagger call push-helm \
             --source=. \
-            --helm-username=env://QUAY_USERNAME \
-            --helm-password=env://QUAY_PASSWORD \
+            --helm-username=env://QUAY_IO_USERNAME \
+            --helm-password=env://QUAY_IO_PASSWORD \
             --version "${{ steps.tag.outputs.release_tag }}"
 
       - name: Create GitHub Release

@@ -421,7 +421,7 @@ task image TAG=dev
 # Build image + package the chart exactly as a release would (no push)
 task dist
 
-# Publish image + chart to quay (needs QUAY_USERNAME/QUAY_PASSWORD)
+# Publish image + chart to quay (needs QUAY_IO_USERNAME/QUAY_IO_PASSWORD)
 task push
 
 # Run unit tests

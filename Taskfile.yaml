@@ -95,12 +95,12 @@ tasks:
       - dagger call build --source=. export --path=./dist
 
   push:
-    desc: "Publish the image, then package+push the chart pinned to it (dagger call push-helm). Needs QUAY_USERNAME/QUAY_PASSWORD. Override REGISTRY=... and HELM_REGISTRY=... as needed."
+    desc: "Publish the image, then package+push the chart pinned to it (dagger call push-helm). Needs QUAY_IO_USERNAME/QUAY_IO_PASSWORD. Override REGISTRY=... and HELM_REGISTRY=... as needed."
     cmds:
       - >-
         dagger call push-helm
         --source=.
         --registry="{{.REGISTRY}}"
         --helm-registry="{{.HELM_REGISTRY}}"
-        --helm-username=env://QUAY_USERNAME
-        --helm-password=env://QUAY_PASSWORD
+        --helm-username=env://QUAY_IO_USERNAME
+        --helm-password=env://QUAY_IO_PASSWORD
