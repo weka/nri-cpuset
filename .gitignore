@@ -13,3 +13,9 @@ test/e2e/test/
 reports
 .env
 .temp
+
+# Build/release artifacts and generated Dagger SDK
+/dist/
+.dagger/sdk/
+.dagger/.venv/
+.dagger/src/*/__pycache__/

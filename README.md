@@ -40,23 +40,25 @@ The Weka NRI CPUSet Component enables fine-grained CPU and NUMA memory managemen
 
 ### Deployment Methods
 
-#### Method 1: DaemonSet Deployment (Recommended)
+#### Method 1: DaemonSet via Helm (Recommended)
 
-Deploy using Kubernetes manifests for easy management and updates:
+Releases publish the image to `quay.io/weka.io/weka-nri-cpuset` and the Helm
+chart to `oci://quay.io/weka.io/helm/weka-nri-cpuset`, with the chart pinned
+to the exact image it was released with (chart version == appVersion == image
+tag). Pick a version from the [releases page](https://github.com/wekafs/weka-nri-cpuset/releases):
 
 ```bash
-# Deploy the NRI plugin as a DaemonSet
+helm upgrade --install weka-nri-cpuset oci://quay.io/weka.io/helm/weka-nri-cpuset \
+  --version <release-version> \
+  --namespace kube-system
+```
+
+Or with raw manifests (edit the image tag in the DaemonSet first):
+
+```bash
 kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/rbac.yaml
 kubectl apply -f https://raw.githubusercontent.com/wekafs/weka-nri-cpuset/main/deploy/manifests/daemonset.yaml
 ```
-
-Or with Helm:
-
-```bash
-helm install weka-nri-cpuset ./deploy/helm/weka-nri-cpuset
-```
-
-**Note**: When using the DaemonSet method, you'll need to specify the image tag from our [releases page](https://github.com/wekafs/weka-nri-cpuset/releases) in the manifest, as we don't currently publish a `:latest` tag.
 
 #### Method 2: Direct Host Installation
 
@@ -394,14 +396,23 @@ plugin problem may have wedged containerd's event dispatch:
 git clone https://github.com/wekafs/weka-nri-cpuset.git
 cd weka-nri-cpuset
 
-# Build for local testing
-make build
+# The Taskfile is the dev/CI contract; `task verify` is what CI gates on
+task verify        # gofmt check + go vet + unit tests with -race
 
-# Build Docker image
-make image IMAGE_TAG=dev
+# Build for local testing
+task build
+
+# Build the image with plain docker (no Dagger)
+task image TAG=dev
+
+# Build image + package the chart exactly as a release would (no push)
+task dist
+
+# Publish image + chart to quay (needs QUAY_USERNAME/QUAY_PASSWORD)
+task push
 
 # Run unit tests
-make test
+task test
 
 # Run the full e2e suite against a local multi-node k3s-in-docker cluster
 # (requires docker + k3d; no NUMA/SMT coverage, everything else runs)
