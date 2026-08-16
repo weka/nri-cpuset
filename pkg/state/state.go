@@ -171,7 +171,7 @@ func (m *Manager) buildSharedPoolUpdatesLocked(alloc Allocator) []*api.Container
 			// Never leave a shared container with an empty cpuset
 			continue
 		}
-		updates = append(updates, &api.ContainerUpdate{
+		update := &api.ContainerUpdate{
 			ContainerId: containerInfo.ID,
 			Linux: &api.LinuxContainerUpdate{
 				Resources: &api.LinuxResources{
@@ -180,7 +180,16 @@ func (m *Manager) buildSharedPoolUpdatesLocked(alloc Allocator) []*api.Container
 					},
 				},
 			},
-		})
+		}
+		// Shared-pool squeezes are best-effort by nature: these updates ride
+		// other containers' create/stop responses, and a shared container
+		// that exited between the state read and the runtime applying the
+		// batch must not fail an unrelated pod's operation. Reallocation
+		// updates (moving integer containers to make room for an annotated
+		// pod) deliberately do NOT set this — there, failing the creation is
+		// the transactional intent.
+		update.SetIgnoreFailure()
+		updates = append(updates, update)
 		containerInfo.CPUs = containerPool
 	}
 	return updates
@@ -1178,6 +1187,8 @@ func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.C
 	}
 
 	// Fallback to immediate updates for backwards compatibility (tests, etc.)
+	// Kept as an inline loop only for the no-callback path; mirrors
+	// buildSharedPoolUpdatesLocked including the best-effort marking.
 	updates := make([]*api.ContainerUpdate, 0)
 	newSharedPool := m.computeSharedPool(alloc.GetOnlineCPUs())
 
@@ -1197,6 +1208,7 @@ func (m *Manager) RemoveContainer(containerID string, alloc Allocator) ([]*api.C
 					},
 				},
 			}
+			update.SetIgnoreFailure()
 			updates = append(updates, update)
 			containerInfo.CPUs = containerPool
 		}
