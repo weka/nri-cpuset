@@ -84,7 +84,9 @@ log_info "Plugin pods:"
 kubectl get pods -n kube-system -l app=weka-nri-cpuset -o wide
 
 log_info "Running e2e tests"
-GINKGO_ARGS=(-r --timeout="$TEST_TIMEOUT" --label-filter="e2e")
+# Note: the suite labels EVERY spec "e2e" at RunSpecs level, so excluding
+# stress/chaos requires the negation (same as hack/e2e-live.sh)
+GINKGO_ARGS=(-r --timeout="$TEST_TIMEOUT" --label-filter="e2e && !stress")
 [[ -n "$TEST_PARALLEL" ]] && GINKGO_ARGS+=(-p --procs="$TEST_PARALLEL")
 [[ -n "$GINKGO_FOCUS" ]] && GINKGO_ARGS+=(--focus="$GINKGO_FOCUS")
 
