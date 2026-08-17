@@ -5,6 +5,13 @@ from dagger import Ignore, dag, function, object_type
 
 LINUX_AMD64 = dagger.Platform("linux/amd64")
 
+# Image releases are multi-arch: one manifest list covering both platforms, so
+# a DaemonSet resolves the right variant per node (amd64 servers, arm64/Grace).
+IMAGE_PLATFORMS = [
+    dagger.Platform("linux/amd64"),
+    dagger.Platform("linux/arm64"),
+]
+
 # Mirrors this repo's .gitignore so a publish digest isn't polluted by local
 # build artifacts, IDE state, generated vendor/, or the dagger module's own
 # generated sdk/.
@@ -55,9 +62,11 @@ async def _publish_image(
     """
     if not version:
         version = await _calc_version(source)
-    container = source.docker_build(platform=LINUX_AMD64)
+    variants = [source.docker_build(platform=p) for p in IMAGE_PLATFORMS]
     image_name = f"{registry}:{version}"
-    await container.publish(image_name)
+    # publish() with platform_variants pushes a manifest list; the first
+    # container is one variant, the rest ride along
+    await variants[0].publish(image_name, platform_variants=variants[1:])
     return image_name, version
 
 
@@ -161,9 +170,11 @@ class NriCpusetFlows:
         """
         if not version:
             version = await _calc_version(source)
-        # Built, not published: proves the Dockerfile still builds, which is
-        # the other half of what a pre-merge check is for.
-        await source.docker_build(platform=LINUX_AMD64).sync()
+        # Built, not published: proves the Dockerfile still builds FOR EVERY
+        # RELEASE PLATFORM, which is the other half of what a pre-merge check
+        # is for.
+        for platform in IMAGE_PLATFORMS:
+            await source.docker_build(platform=platform).sync()
         packaged = _package_chart(source.directory(CHART_DIR), registry, version)
         return packaged.directory("/out")
 

@@ -476,6 +476,7 @@ containerd 2.x with NRI enabled out of the box.
 | OS | Architecture | Status |
 |----|--------------|--------|
 | Linux | x86_64 | ✅ Fully supported |
+| Linux | arm64 | ✅ Fully supported |
 
 
 ## License
