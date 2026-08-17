@@ -10,7 +10,7 @@ spec:
   template:
     metadata:
       annotations:
-        weka.io/cores-ids: "0-11,33-43"
+        weka.io/core-ids: "0-11,33-43"
       labels:
         app: compute-annotated
     spec:

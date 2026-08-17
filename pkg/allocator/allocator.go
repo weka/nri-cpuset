@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	WekaAnnotation = "weka.io/cores-ids"
+	WekaAnnotation = "weka.io/core-ids"
 )
 
 type CPUAllocator struct {
@@ -20,7 +20,7 @@ type CPUAllocator struct {
 
 	// Node-level forbidden CPUs (--forbid-core-ids): never handed out as
 	// exclusive allocations. Annotated pods still override — an explicit
-	// cores-ids annotation is the stronger, deliberate statement.
+	// core-ids annotation is the stronger, deliberate statement.
 	nodeForbidden []int
 }
 

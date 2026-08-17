@@ -80,7 +80,7 @@ func HasIntegerSemantics(container *api.Container) bool {
 func DetermineContainerMode(pod *api.PodSandbox, container *api.Container) string {
 	// Check for annotation first
 	if pod.Annotations != nil {
-		if _, hasAnnotation := pod.Annotations["weka.io/cores-ids"]; hasAnnotation {
+		if _, hasAnnotation := pod.Annotations["weka.io/core-ids"]; hasAnnotation {
 			return "annotated"
 		}
 	}
@@ -115,7 +115,7 @@ func GetForbiddenCPUs(pod *api.PodSandbox) []int {
 	// Check for weka.io/forbid-core-ids annotation
 	forbidList, exists := pod.Annotations["weka.io/forbid-core-ids"]
 	if exists && forbidList != "" {
-		// Parse the CPU list - same format as cores-ids annotation
+		// Parse the CPU list - same format as core-ids annotation
 		forbiddenCPUs, err := numa.ParseCPUList(forbidList)
 		if err != nil {
 			// If parsing fails, continue (ignore invalid annotation)
@@ -125,14 +125,14 @@ func GetForbiddenCPUs(pod *api.PodSandbox) []int {
 		}
 	}
 
-	// Check for weka.io/cores-ids annotation (treat as forbidden for integer pods)
-	coresList, exists := pod.Annotations["weka.io/cores-ids"]
+	// Check for weka.io/core-ids annotation (treat as forbidden for integer pods)
+	coresList, exists := pod.Annotations["weka.io/core-ids"]
 	if exists && coresList != "" {
 		// Parse the CPU list
 		coresCPUs, err := numa.ParseCPUList(coresList)
 		if err != nil {
 			// If parsing fails, continue (ignore invalid annotation)
-			wlog.Warnf("Failed to parse cores-ids annotation '%s': %v", coresList, err)
+			wlog.Warnf("Failed to parse core-ids annotation '%s': %v", coresList, err)
 		} else {
 			cpus = append(cpus, coresCPUs...)
 		}

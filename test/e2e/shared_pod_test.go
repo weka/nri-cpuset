@@ -248,7 +248,7 @@ var _ = Describe("Shared Pod Tests", Label("e2e", "parallel"), func() {
 			Expect(err).ToNot(HaveOccurred())
 			nodeCapacity := node.Status.Capacity.Cpu().Value()
 			pod := createTestPod("cpu-exhausting-annotated", map[string]string{
-				"weka.io/cores-ids": fmt.Sprintf("0-%d", nodeCapacity-1),
+				"weka.io/core-ids": fmt.Sprintf("0-%d", nodeCapacity-1),
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -294,7 +294,7 @@ var _ = Describe("Mixed Workload Scenarios", Label("e2e", "parallel"), func() {
 		It("should handle annotated, integer, and shared pods together", func() {
 			By("Creating an annotated pod")
 			annotatedPod := createTestPod("mixed-annotated", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})

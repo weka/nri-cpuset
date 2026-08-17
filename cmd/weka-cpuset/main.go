@@ -87,11 +87,11 @@ func main() {
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Dry run mode (no actual cgroup changes)")
 	rootCmd.Flags().StringVar(&pluginIdx, "plugin-index", "99", "Plugin index for NRI registration (default: 99)")
 	rootCmd.Flags().IntVar(&minSharedCPUs, "min-shared-cpus", 1, "Minimum CPUs that must remain in the shared pool; exclusive reservations that would go below this are rejected (0 disables)")
-	rootCmd.Flags().BoolVar(&strictAnnotated, "strict-annotated-resources", false, "Reject annotated pods whose CPU limits do not match their cores-ids count (default: warn only)")
-	rootCmd.Flags().StringVar(&nodeForbidCPUs, "forbid-core-ids", "", "Node-level forbidden CPUs (e.g. \"0-3,8\"): never allocated exclusively and excluded from every shared pool; per-pod weka.io/forbid-core-ids adds to this. Annotated cores-ids still override.")
+	rootCmd.Flags().BoolVar(&strictAnnotated, "strict-annotated-resources", false, "Reject annotated pods whose CPU limits do not match their core-ids count (default: warn only)")
+	rootCmd.Flags().StringVar(&nodeForbidCPUs, "forbid-core-ids", "", "Node-level forbidden CPUs (e.g. \"0-3,8\"): never allocated exclusively and excluded from every shared pool; per-pod weka.io/forbid-core-ids adds to this. Annotated core-ids still override.")
 	rootCmd.Flags().StringVar(&kubeletStateFile, "kubelet-state-file", "/var/lib/kubelet/cpu_manager_state", "Path to kubelet's cpu_manager_state; the plugin refuses to start if it shows a non-'none' CPU manager policy (empty or missing file: check skipped)")
 	rootCmd.Flags().StringVar(&heartbeatFile, "heartbeat-file", "/tmp/weka-cpuset-heartbeat", "File whose mtime is refreshed only while the allocation path is responsive; 'weka-cpuset healthy' checks it (liveness probe)")
-	rootCmd.Flags().BoolVar(&alignAnnotQuota, "align-annotated-quota", false, "Raise annotated containers' CFS quota to cores-ids count x period so a pod pinned to N CPUs can use N CPUs (default off: pod-spec limits are respected as-is)")
+	rootCmd.Flags().BoolVar(&alignAnnotQuota, "align-annotated-quota", false, "Raise annotated containers' CFS quota to core-ids count x period so a pod pinned to N CPUs can use N CPUs (default off: pod-spec limits are respected as-is)")
 	rootCmd.Flags().BoolVar(&bindIntegerNUMA, "bind-integer-numa", false, "Bind integer containers' cpuset.mems to their NUMA node when the allocation is single-node (default off: memory stays unrestricted for reallocation flexibility; already-faulted pages are never migrated)")
 
 	// Liveness probe subcommand: exits non-zero when the heartbeat is stale,
@@ -597,7 +597,7 @@ func (p *plugin) releaseContainer(container *api.Container, reason string) error
 // Helper methods for container mode determination and handling
 
 // validateAnnotatedResources checks that an annotated pod's CPU limits match
-// its cores-ids count. The kube-scheduler only accounts requests/limits — an
+// its core-ids count. The kube-scheduler only accounts requests/limits — an
 // annotation reserving more CPUs than the pod requests over-commits the node,
 // and a later bound-but-unallocatable pod wedges in a CreateContainerError
 // retry loop forever (it is never rescheduled). Returns an error in strict

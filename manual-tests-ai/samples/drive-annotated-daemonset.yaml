@@ -10,7 +10,7 @@ spec:
   template:
     metadata:
       annotations:
-        weka.io/cores-ids: "16-21,48-54"
+        weka.io/core-ids: "16-21,48-54"
       labels:
         app: drive-annotated
     spec:

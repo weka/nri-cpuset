@@ -281,7 +281,7 @@ var _ = Describe("Chaos Stress Testing", Label("stress", "chaos"), func() {
 			By("Attempting to create pods that should fail due to resource exhaustion")
 			// Try to create annotated pods requesting specific CPUs that should conflict
 			conflictPod := createTestPod("should-fail-exhaustion", map[string]string{
-				"weka.io/cores-ids": "0,1,2,3,4,5", // Request more CPUs than available
+				"weka.io/core-ids": "0,1,2,3,4,5", // Request more CPUs than available
 			}, &corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("100m"),
@@ -365,7 +365,7 @@ var _ = Describe("Chaos Stress Testing", Label("stress", "chaos"), func() {
 				podName := fmt.Sprintf("rapid-conflict-%d", i)
 
 				conflictPod := createTestPod(podName, map[string]string{
-					"weka.io/cores-ids": conflictCPUs,
+					"weka.io/core-ids": conflictCPUs,
 				}, nil)
 
 				createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, conflictPod, metav1.CreateOptions{})
@@ -423,7 +423,7 @@ func createPodTemplates(nodeCPUCount int) []PodTemplate {
 			Name:    "annotated-single",
 			PodType: "annotated",
 			Annotations: map[string]string{
-				"weka.io/cores-ids": "0",
+				"weka.io/core-ids": "0",
 			},
 			Resources: nil,
 			Weight:    2,
@@ -432,7 +432,7 @@ func createPodTemplates(nodeCPUCount int) []PodTemplate {
 			Name:    "annotated-pair",
 			PodType: "annotated",
 			Annotations: map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			},
 			Resources: nil,
 			Weight:    2,
@@ -441,7 +441,7 @@ func createPodTemplates(nodeCPUCount int) []PodTemplate {
 			Name:    "annotated-range",
 			PodType: "annotated",
 			Annotations: map[string]string{
-				"weka.io/cores-ids": "0-2",
+				"weka.io/core-ids": "0-2",
 			},
 			Resources: nil,
 			Weight:    1,
@@ -521,7 +521,7 @@ func createPodTemplates(nodeCPUCount int) []PodTemplate {
 			Name:    fmt.Sprintf("annotated-dynamic-%d", i),
 			PodType: "annotated",
 			Annotations: map[string]string{
-				"weka.io/cores-ids": fmt.Sprintf("%d", i),
+				"weka.io/core-ids": fmt.Sprintf("%d", i),
 			},
 			Resources: nil,
 			Weight:    1,
@@ -620,7 +620,7 @@ func selectRandomTemplate(templates []PodTemplate, rng *rand.Rand) PodTemplate {
 
 // randomizeAnnotations creates variations of CPU annotations for chaos testing
 func randomizeAnnotations(baseAnnotations map[string]string, nodeCPUCount int, rng *rand.Rand) map[string]string {
-	if _, exists := baseAnnotations["weka.io/cores-ids"]; exists {
+	if _, exists := baseAnnotations["weka.io/core-ids"]; exists {
 		// Create random variations of CPU selections
 		maxCPU := min(nodeCPUCount-1, 31) // Use reasonable CPU range
 
@@ -632,7 +632,7 @@ func randomizeAnnotations(baseAnnotations map[string]string, nodeCPUCount int, r
 
 		newAnnotations := make(map[string]string)
 		for k, v := range baseAnnotations {
-			if k == "weka.io/cores-ids" {
+			if k == "weka.io/core-ids" {
 				newAnnotations[k] = variations[rng.Intn(len(variations))]
 			} else {
 				newAnnotations[k] = v
@@ -789,7 +789,7 @@ func validatePodCPUAllocation(pod *corev1.Pod, stressState *StressTestState) err
 	// For annotated pods, check if they got requested CPUs
 	podType := stressState.PodTypes[pod.Name]
 	if podType == "annotated" {
-		if annotation, exists := pod.Annotations["weka.io/cores-ids"]; exists {
+		if annotation, exists := pod.Annotations["weka.io/core-ids"]; exists {
 			// Parse requested CPUs from annotation
 			requestedCPUs := parseCPUList(annotation)
 

@@ -34,10 +34,10 @@ minSharedCPUs: 1
 
 # Node-level forbidden CPUs (e.g. "0-3"): never allocated exclusively and
 # excluded from every shared pool. Per-pod weka.io/forbid-core-ids adds to
-# this; annotated cores-ids still override.
+# this; annotated core-ids still override.
 forbidCoreIds: ""
 
-# Reject annotated pods whose CPU limits do not match their cores-ids count.
+# Reject annotated pods whose CPU limits do not match their core-ids count.
 # Off by default (warn only): the kube-scheduler cannot account for annotated
 # reservations unless limits match, so enabling this prevents node
 # over-commit at the cost of requiring aligned pod specs.

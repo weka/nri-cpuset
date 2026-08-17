@@ -22,7 +22,7 @@ var _ = Describe("Plugin Recovery and Synchronization", Label("e2e", "parallel")
 			By("Creating pods before plugin restart")
 			// Create annotated pod
 			annotatedPod := createTestPod("recovery-annotated", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			// Create integer pod
@@ -165,7 +165,7 @@ var _ = Describe("Plugin Recovery and Synchronization", Label("e2e", "parallel")
 		It("should handle synchronization events correctly", func() {
 			By("Creating initial workload")
 			annotatedPod := createTestPod("sync-annotated", map[string]string{
-				"weka.io/cores-ids": "0,2",
+				"weka.io/core-ids": "0,2",
 			}, nil)
 
 			sharedPod := createTestPod("sync-shared", nil, nil)
@@ -327,7 +327,7 @@ var _ = Describe("Live Container Updates", Label("e2e", "parallel"), func() {
 		It("should maintain annotated pod assignments during shared pool updates", func() {
 			By("Creating annotated pod with fixed CPU assignment first")
 			annotatedPod := createTestPod("live-annotated", map[string]string{
-				"weka.io/cores-ids": "0,1", // Create annotated pod first to secure these CPUs
+				"weka.io/core-ids": "0,1", // Create annotated pod first to secure these CPUs
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})

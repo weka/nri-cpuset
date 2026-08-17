@@ -348,7 +348,7 @@ var _ = Describe("Container lifecycle state handling", func() {
 	})
 
 	Describe("opt-in behavior flags", func() {
-		It("aligns annotated CFS quota with the cores-ids count when enabled", func() {
+		It("aligns annotated CFS quota with the core-ids count when enabled", func() {
 			manager.SetAlignAnnotatedQuota(true)
 			annotPod := &api.PodSandbox{
 				Id: "pod-a", Uid: "a", Name: "pod-a", Namespace: "test",

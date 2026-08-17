@@ -21,7 +21,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should pin CPUs according to annotation", func() {
 			By("Creating a pod with CPU annotation")
 			pod := createTestPod("annotated-test-pod", map[string]string{
-				"weka.io/cores-ids": "0,2,4",
+				"weka.io/core-ids": "0,2,4",
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -43,7 +43,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should handle CPU ranges in annotations", func() {
 			By("Creating a pod with CPU range annotation")
 			pod := createTestPod("range-annotated-pod", map[string]string{
-				"weka.io/cores-ids": "0-2,6",
+				"weka.io/core-ids": "0-2,6",
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -65,7 +65,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should allow multiple annotated pods to share CPUs", func() {
 			By("Creating first annotated pod")
 			pod1 := createTestPod("shared-annotated-1", map[string]string{
-				"weka.io/cores-ids": "0,2",
+				"weka.io/core-ids": "0,2",
 			}, nil)
 
 			createdPod1, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod1, metav1.CreateOptions{})
@@ -76,7 +76,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 
 			By("Creating second annotated pod sharing CPUs")
 			pod2 := createTestPod("shared-annotated-2", map[string]string{
-				"weka.io/cores-ids": "0,2",
+				"weka.io/core-ids": "0,2",
 			}, nil)
 
 			createdPod2, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod2, metav1.CreateOptions{})
@@ -101,7 +101,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should reject pods with invalid CPU annotations", func() {
 			By("Creating a pod with invalid CPU annotation")
 			pod := createTestPod("invalid-annotated-pod", map[string]string{
-				"weka.io/cores-ids": "999",
+				"weka.io/core-ids": "999",
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -131,7 +131,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should set memory nodes for annotated pods on single NUMA node", func() {
 			By("Creating an annotated pod with CPUs from single NUMA node")
 			pod := createTestPod("numa-single-annotated-pod", map[string]string{
-				"weka.io/cores-ids": "0,1", // Assuming these are on NUMA node 0
+				"weka.io/core-ids": "0,1", // Assuming these are on NUMA node 0
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -154,7 +154,7 @@ var _ = Describe("Annotated Pod Tests", Label("e2e", "parallel"), func() {
 		It("should set memory nodes for annotated pods spanning multiple NUMA nodes", func() {
 			By("Creating an annotated pod with CPUs from multiple NUMA nodes")
 			pod := createTestPod("numa-multi-annotated-pod", map[string]string{
-				"weka.io/cores-ids": "0,4", // Assuming these are on different NUMA nodes
+				"weka.io/core-ids": "0,4", // Assuming these are on different NUMA nodes
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -259,7 +259,7 @@ var _ = Describe("Annotated Pod Error Cases", Label("e2e", "parallel"), func() {
 
 				podName := fmt.Sprintf("malformed-pod-%d-%d", GinkgoRandomSeed(), i)
 				pod := createTestPod(podName, map[string]string{
-					"weka.io/cores-ids": tc.annotation,
+					"weka.io/core-ids": tc.annotation,
 				}, nil)
 
 				_, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
@@ -308,7 +308,7 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 			}
 			reserveUpper := nodeAlloc - 5 // leaves 4 CPUs free
 			annotatedPod := createTestPod("conflict-annotated", map[string]string{
-				"weka.io/cores-ids": fmt.Sprintf("0-%d", reserveUpper),
+				"weka.io/core-ids": fmt.Sprintf("0-%d", reserveUpper),
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -386,7 +386,7 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 		It("should reject annotated pods when CPUs are reserved by integer pods", func() {
 			By("Creating an annotated pod that will reserve specific CPUs")
 			annotatedPod := createTestPod("conflict-annotated-first", map[string]string{
-				"weka.io/cores-ids": "0,1", // Request specific CPUs first
+				"weka.io/core-ids": "0,1", // Request specific CPUs first
 			}, nil)
 
 			createdAnnotated, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -437,7 +437,7 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 
 			By("Now creating a conflicting annotated pod that requests CPUs already taken by integer pod")
 			conflictAnnotatedPod := createTestPod("conflict-annotated-second", map[string]string{
-				"weka.io/cores-ids": "2,3", // Request CPUs likely allocated to integer pod
+				"weka.io/core-ids": "2,3", // Request CPUs likely allocated to integer pod
 			}, nil)
 
 			_, err = kubeClient.CoreV1().Pods(testNamespace).Create(ctx, conflictAnnotatedPod, metav1.CreateOptions{})
@@ -478,7 +478,7 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 		It("should allow annotated pods to share CPUs with each other but not with integer pods", func() {
 			By("Creating first annotated pod")
 			annotated1 := createTestPod("share-annotated-1", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			created1, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotated1, metav1.CreateOptions{})
@@ -486,7 +486,7 @@ var _ = Describe("CPU Conflict Resolution", Label("e2e", "parallel"), func() {
 
 			By("Creating second annotated pod sharing the same CPUs")
 			annotated2 := createTestPod("share-annotated-2", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			created2, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotated2, metav1.CreateOptions{})

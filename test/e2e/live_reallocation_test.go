@@ -53,7 +53,7 @@ func parseCPUList(cpuList string) []string {
 
 var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), func() {
 	// const (
-	// 	WekaAnnotation = "weka.io/cores-ids"
+	// 	WekaAnnotation = "weka.io/core-ids"
 	// )
 
 	BeforeEach(func() {
@@ -135,7 +135,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 			AddDebugInfo(fmt.Sprintf("Creating annotated pod requesting conflicting CPU: %s", conflictCPU))
 
 			annotatedPod := createTestPod("annotated-realloc-conflict", map[string]string{
-				"weka.io/cores-ids": conflictCPU,
+				"weka.io/core-ids": conflictCPU,
 			}, nil)
 
 			createdAnnotatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -264,7 +264,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 			AddDebugInfo(fmt.Sprintf("Creating annotated pod requesting conflicting CPUs: %s", conflictSpec))
 
 			annotatedPod := createTestPod("annotated-multi-conflict", map[string]string{
-				"weka.io/cores-ids": conflictSpec,
+				"weka.io/core-ids": conflictSpec,
 			}, nil)
 
 			createdAnnotatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -392,7 +392,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 			By("Creating annotated pod with small CPU request but large conflicting annotation")
 			// Small CPU request (100m) so K8s scheduler accepts it, but large CPU annotation so NRI rejects it
 			conflictPod := createTestPod("impossible-annotated", map[string]string{
-				"weka.io/cores-ids": conflictSpec,
+				"weka.io/core-ids": conflictSpec,
 			}, &corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("100m"),
@@ -625,7 +625,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 		It("should allow multiple annotated containers to share the same CPUs", func() {
 			By("Creating first annotated pod with specific CPUs")
 			firstPod := createTestPod("annotated-shared-1", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			createdFirstPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, firstPod, metav1.CreateOptions{})
@@ -645,7 +645,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 
 			By("Creating second annotated pod sharing the same CPUs")
 			secondPod := createTestPod("annotated-shared-2", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			createdSecondPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, secondPod, metav1.CreateOptions{})
@@ -742,7 +742,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 			conflictingCPUs := numa.FormatCPUList(conflictCPUList)
 
 			conflictPod := createTestPod("conflict-annotated", map[string]string{
-				"weka.io/cores-ids": conflictingCPUs,
+				"weka.io/core-ids": conflictingCPUs,
 			}, nil)
 
 			createdConflictPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, conflictPod, metav1.CreateOptions{})
@@ -782,7 +782,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 		It("should handle invalid CPU annotations gracefully", func() {
 			By("Creating pod with invalid CPU annotation - non-existent CPU")
 			invalidPod := createTestPod("invalid-annotation-test", map[string]string{
-				"weka.io/cores-ids": "999", // Assuming this CPU doesn't exist
+				"weka.io/core-ids": "999", // Assuming this CPU doesn't exist
 			}, nil)
 
 			createdPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, invalidPod, metav1.CreateOptions{})
@@ -820,7 +820,7 @@ var _ = Describe("Live CPU Reallocation Features", Label("e2e", "parallel"), fun
 
 			By("Testing malformed annotation syntax")
 			malformedPod := createTestPod("malformed-annotation-test", map[string]string{
-				"weka.io/cores-ids": "invalid-format-not-a-number",
+				"weka.io/core-ids": "invalid-format-not-a-number",
 			}, nil)
 
 			createdMalformedPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, malformedPod, metav1.CreateOptions{})

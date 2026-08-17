@@ -13,7 +13,7 @@ Project is in early stage of its life and needs more testing and feedback before
 
 The Weka NRI CPUSet Component enables fine-grained CPU and NUMA memory management for containerized workloads in Kubernetes. It supports three types of workloads:
 
-- **Annotated pods**: Pin exact CPUs via annotations (`weka.io/cores-ids`)
+- **Annotated pods**: Pin exact CPUs via annotations (`weka.io/core-ids`)
 - **Integer pods**: Automatic exclusive CPU allocation for static CPU-manager eligible pods
 - **Shared pods**: Dynamic shared pool management for remaining workloads
 
@@ -149,7 +149,7 @@ kubelet-arg:
 
 ### Annotated Pods
 
-Pin containers to specific CPUs using the `weka.io/cores-ids` annotation:
+Pin containers to specific CPUs using the `weka.io/core-ids` annotation:
 
 ```yaml
 apiVersion: v1
@@ -157,7 +157,7 @@ kind: Pod
 metadata:
   name: high-performance-app
   annotations:
-    weka.io/cores-ids: "0,2-3,8"  # Pin to CPUs 0, 2, 3, and 8
+    weka.io/core-ids: "0,2-3,8"  # Pin to CPUs 0, 2, 3, and 8
 spec:
   containers:
   - name: app
@@ -256,7 +256,7 @@ spec:
         memory: "1Gi"
 ```
 
-**Note**: Annotated pods (with `weka.io/cores-ids`) ignore forbidden CPU annotations and always get their exact requested CPUs.
+**Note**: Annotated pods (with `weka.io/core-ids`) ignore forbidden CPU annotations and always get their exact requested CPUs.
 
 ### Real-World Example: Mixed Workload
 
@@ -267,7 +267,7 @@ kind: Pod
 metadata:
   name: database
   annotations:
-    weka.io/cores-ids: "0-3"  # Dedicated to cores 0-3
+    weka.io/core-ids: "0-3"  # Dedicated to cores 0-3
 spec:
   containers:
   - name: db
@@ -391,7 +391,7 @@ plugin problem may have wedged containerd's event dispatch:
 - Restart container runtime after configuration changes
 
 **CPU conflicts**:
-- Check for annotation syntax errors (`weka.io/cores-ids`)
+- Check for annotation syntax errors (`weka.io/core-ids`)
 - Verify sufficient free CPUs for integer pod allocation
 - Review plugin logs for conflict resolution details
 

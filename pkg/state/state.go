@@ -23,7 +23,7 @@ func safeShortID(id string) string {
 }
 
 const (
-	WekaAnnotation = "weka.io/cores-ids"
+	WekaAnnotation = "weka.io/core-ids"
 )
 
 // Container mode constants
@@ -80,7 +80,7 @@ type Manager struct {
 	minSharedCPUs int
 
 	// Opt-in behavior flags (see the corresponding CLI flags for semantics)
-	alignAnnotatedQuota bool // set CFS quota to match cores-ids count
+	alignAnnotatedQuota bool // set CFS quota to match core-ids count
 	bindIntegerNUMA     bool // bind cpuset.mems when an integer allocation is single-NUMA
 
 	// annotRef[cpu] -> refcount (annotated sharing)
@@ -204,7 +204,7 @@ func (m *Manager) MarkUnsynchronized() {
 }
 
 // SetAlignAnnotatedQuota makes annotated adjustments raise the container's
-// CFS quota to cores-ids count x period, so a pod pinned to N CPUs can
+// CFS quota to core-ids count x period, so a pod pinned to N CPUs can
 // actually use N CPUs (the PRD promises unrestricted access to the listed
 // CPUs; a lower limit throttles the pod while still reserving all N).
 // Must be called before the plugin starts serving (flags are read lock-free
@@ -511,7 +511,7 @@ func (m *Manager) updateReservedSetForPlan(reserved []int, oldCPUs []int, newCPU
 
 // createAnnotatedAdjustment creates a container adjustment for an annotated container
 // annotatedQuotaLocked returns the aligned CFS quota for an annotated
-// container (cores-ids count x its period), or nil when alignment is off.
+// container (core-ids count x its period), or nil when alignment is off.
 func (m *Manager) annotatedQuota(container *api.Container, cpuCount int) *api.OptionalInt64 {
 	if !m.alignAnnotatedQuota {
 		return nil

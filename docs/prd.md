@@ -4,7 +4,7 @@
 
 A node-resident component shall control CPU and NUMA-memory placement for every container so that:
 
-- Pod owners can pin exact logical CPUs through the sandbox annotation `weka.io/cores-ids`
+- Pod owners can pin exact logical CPUs through the sandbox annotation `weka.io/core-ids`
 - Pods that qualify for static CPU-manager treatment obtain exclusive CPUs automatically
 - All remaining pods share only the currently unreserved cores
 - The placement rules remain valid across node reboots, crashes and live scale-up/down events
@@ -14,7 +14,7 @@ A node-resident component shall control CPU and NUMA-memory placement for every 
 
 | Term | Definition |
 |------|------------|
-| **Annotated pod** | A pod whose sandbox carries `weka.io/cores-ids: "<CPU-list>"`. The value is a comma/range-formatted list ("0,2-3,8"). The pod may request either fractional CPU shares or whole CPUs. It shall receive unrestricted access to every listed logical CPU. |
+| **Annotated pod** | A pod whose sandbox carries `weka.io/core-ids: "<CPU-list>"`. The value is a comma/range-formatted list ("0,2-3,8"). The pod may request either fractional CPU shares or whole CPUs. It shall receive unrestricted access to every listed logical CPU. |
 | **Integer pod** | A pod without the annotation whose every container meets static CPU-manager criteria: `requests.cpu == limits.cpu`, `requests.memory == limits.memory`, and `limits.cpu` is an integer (`quota % period == 0`). |
 | **Shared pod** | Any pod that is neither annotated nor integer. |
 | **Forbidden CPU annotation** | An optional annotation `weka.io/forbid-core-ids: "<CPU-list>"` that can be applied to any pod type. CPUs listed in this annotation shall be excluded from allocation for that specific pod, providing resource isolation and conflict avoidance. |
@@ -36,12 +36,12 @@ The `weka.io/forbid-core-ids` annotation provides preventive CPU allocation cont
 
 | Pod type | Forbidden CPU Handling | Effect |
 |----------|----------------------|--------|
-| **Annotated** | Annotation is ignored. | Annotated pods always receive their exact requested CPUs from `weka.io/cores-ids`, regardless of forbidden CPU settings. |
+| **Annotated** | Annotation is ignored. | Annotated pods always receive their exact requested CPUs from `weka.io/core-ids`, regardless of forbidden CPU settings. |
 | **Integer** | Exclude forbidden CPUs from allocation pool. | When allocating N exclusive CPUs, the component shall exclude forbidden CPUs from the available set `online − reserved − forbidden`. |
 | **Shared** | Calculate per-container shared pool. | Each shared container receives access to `shared pool − forbidden CPUs for this pod`. This creates per-container shared pools based on individual forbidden CPU patterns. |
 
 #### Syntax and Validation
-- **Format**: Same as `weka.io/cores-ids` - comma/range-formatted list ("0,2-3,8")
+- **Format**: Same as `weka.io/core-ids` - comma/range-formatted list ("0,2-3,8")
 - **Invalid Syntax**: Invalid annotations shall be ignored with a warning logged; pod creation proceeds normally
 - **CPU Validation**: Offline or non-existent CPUs in forbidden list are ignored
 - **Empty Annotation**: Empty or missing annotation imposes no restrictions

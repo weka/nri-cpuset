@@ -156,7 +156,7 @@ var _ = Describe("Forbidden CPU Tests", Label("e2e", "parallel"), func() {
 		It("should handle both reserved and forbidden CPUs correctly", func() {
 			By("Creating an annotated pod to reserve some CPUs")
 			annotatedPod := createTestPod("reserved-cpu-pod", map[string]string{
-				"weka.io/cores-ids": "0,1",
+				"weka.io/core-ids": "0,1",
 			}, nil)
 
 			createdAnnotatedPod, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, annotatedPod, metav1.CreateOptions{})
@@ -285,7 +285,7 @@ var _ = Describe("Forbidden CPU Tests", Label("e2e", "parallel"), func() {
 		It("should not affect annotated pods (they get exact CPUs)", func() {
 			By("Creating an annotated pod that requests forbidden CPUs")
 			pod := createTestPod("annotated-forbidden-pod", map[string]string{
-				"weka.io/cores-ids":       "1,3", // Request specific CPUs
+				"weka.io/core-ids":        "1,3", // Request specific CPUs
 				"weka.io/forbid-core-ids": "1,3", // Same CPUs are forbidden for others
 			}, nil)
 

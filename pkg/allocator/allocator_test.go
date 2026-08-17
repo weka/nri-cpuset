@@ -479,7 +479,7 @@ var _ = Describe("Advanced Allocation Scenarios", func() {
 			}
 			_, err := allocator.handleAnnotatedContainer(pod, []int{})
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("missing weka.io/cores-ids"))
+			Expect(err.Error()).To(ContainSubstring("missing weka.io/core-ids"))
 		})
 
 		It("should return error for offline CPU in annotation", func() {

@@ -143,7 +143,7 @@ type updateRequest struct {
 The plugin classifies containers into three types based on resource requirements:
 
 ### 1. Annotated Containers
-- **Trigger**: `weka.io/cores-ids` annotation present
+- **Trigger**: `weka.io/core-ids` annotation present
 - **Behavior**: Pin to specific CPUs listed in annotation
 - **Sharing**: Multiple annotated containers can share the same CPUs
 - **Priority**: Highest (can trigger reallocation of integer containers)
